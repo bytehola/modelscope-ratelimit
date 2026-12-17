@@ -94,8 +94,8 @@ import (
 	_ "time/tzdata"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 	modelscope "modelscope-ratelimit/internal/ratelimit"
 )
@@ -104,7 +104,7 @@ import (
 // 出现在宿主自己的日志文件里。
 var store = modelscope.NewStore(stderrLogger{})
 
-const pluginVersion = "2.4.15"
+const pluginVersion = "2.4.19"
 
 var pluginHost *C.cliproxy_host_api
 
@@ -499,28 +499,40 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
-// applyAccountLevelDisable 处理两类"服务端以账号为单位拒绝"的失败。核心层已经在 OnUsage 里按
-// 日禁用处理过当前凭据，这里补上核心层看不到的两件事：
+// applyAccountLevelDisable 处理服务端以账号为单位拒绝的失败。核心层已经更新当前凭据状态，
+// 这里补上核心层看不到的两件事：
 //
-//   - 立刻更新账号缓存，让前端不必等下一次刷新就能看到真实原因。魔粒耗尽会把余额写成 0，未验证
-//     邮箱只改状态，因为那不是余额问题。
+//   - 立刻更新账号缓存，让前端不必等下一次刷新就能看到真实原因。魔粒耗尽会把余额写成 0，其余
+//     账号级限制只改调度状态，因为那不是余额问题。
 //   - 把禁用广播给跨 provider 共享同一原始 api key 的其它 auth ID。同一个 Modelscope 账号挂在
 //     第二个托管 provider 名下时，服务端会照原样再拒一次，不能逐 provider 白撞同一个账号。
 //
-// 两类条件都是"在充值或验证之前这个账号确实不可用"，所以都走当日禁用（午夜恢复），与速率窗口
-// 那种短期退避不同。
+// 魔粒耗尽、未验证邮箱按自然日恢复；临时限制使用文案给出的跨日解除时刻；黑名单持续到插件重载。
 func applyAccountLevelDisable(rec modelscope.UsageRecord) {
 	if !rec.Failed || rec.Failure == nil {
 		return
 	}
+	now := store.Now()
 	var (
 		reason          string
+		permanent       bool
+		temporary       bool
+		temporaryWindow modelscope.TemporaryLimitWindow
 		markAccountView func(maskedKey string)
 	)
 	switch {
 	case modelscope.IsInsufficientBalance(rec.Failure.StatusCode, rec.Failure.Body):
 		reason = ""
 		markAccountView = markAccountExhausted
+	case modelscope.IsBlacklisted(rec.Failure.StatusCode, rec.Failure.Body):
+		reason = modelscope.ReasonBlacklisted
+		permanent = true
+		markAccountView = markAccountBlacklisted
+	case modelscope.IsTemporaryLimit(rec.Failure.StatusCode, rec.Failure.Body):
+		reason = modelscope.ReasonTemporaryLimit
+		temporary = true
+		temporaryWindow, _ = store.TemporaryLimitWindow(rec.Failure.StatusCode, rec.Failure.Body, now)
+		markAccountView = markAccountTemporaryLimit
 	case modelscope.IsUnverifiedAccount(rec.Failure.StatusCode, rec.Failure.Body):
 		reason = modelscope.ReasonUnverified
 		markAccountView = markAccountUnverified
@@ -544,12 +556,18 @@ func applyAccountLevelDisable(rec modelscope.UsageRecord) {
 	if !ok {
 		return
 	}
-	now := store.Now()
 	for _, otherAuthID := range resolved.rawToAuthIDs[rawKey] {
 		if otherAuthID == rec.AuthID {
 			continue
 		}
-		store.DisableGlobalWithReason(otherAuthID, model, reason, now)
+		switch {
+		case permanent:
+			store.DisableGlobalPermanentlyWithReason(otherAuthID, model, reason, now)
+		case temporary:
+			store.DisableTemporaryLimit(otherAuthID, model, temporaryWindow, now)
+		default:
+			store.DisableGlobalWithReason(otherAuthID, model, reason, now)
+		}
 	}
 }
 
@@ -623,9 +641,9 @@ func configure(raw []byte) error {
 		}
 		now := time.Now()
 
-		// 密钥失效的账号不再探测：那把 session 已经换不到当日魔粒，打了也是白打。重探只能走全量取数
-		// （插件重载，或管理中心"全部签到"）。
-		deadAccounts := unauthorizedMaskedKeys()
+		// 密钥失效和永久黑名单账号不再探测：这些 session 已经不可恢复，打了也是白打。重探只能走
+		// 全量取数（插件重载，或管理中心"全部签到"）。
+		deadAccounts := permanentlyDisabledMaskedKeys()
 		skippedDead := 0
 		var swg sync.WaitGroup
 		sem := make(chan struct{}, 20)
@@ -684,7 +702,7 @@ func configure(raw []byte) error {
 		}
 		swg.Wait()
 		if skippedDead > 0 {
-			logInfo("modelscope-ratelimit: midnight sign-in skipped %d credential(s) marked unauthorized", skippedDead)
+			logInfo("modelscope-ratelimit: midnight sign-in skipped %d permanently disabled credential(s)", skippedDead)
 		}
 		// 刷新账号缓存，让首次打开页面就能拿到数据。用 forceBackgroundRefresh 避免与正在进行的刷新争抢。
 		go func() {
@@ -849,10 +867,7 @@ func (g *stableIDGen) Next(kind string, parts ...string) string {
 
 const methodHostAuthModels = "host.auth.models"
 
-type hostAuthModelEntry struct {
-	ID        string `json:"id"`
-	AuthIndex string `json:"auth_index"`
-}
+type hostAuthModelEntry = pluginapi.HostAuthModels
 
 // hostAuthModels 通过宿主回调读取全部运行时凭据。与 host.auth.list 只返回文件型和显式
 // runtime-only 凭据不同，host.auth.models 也包含配置式 openai-compatibility 凭据，因此能覆盖
@@ -862,9 +877,7 @@ var hostAuthModels = func() ([]hostAuthModelEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Credentials []hostAuthModelEntry `json:"credentials"`
-	}
+	var response pluginapi.HostAuthModelsResponse
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return nil, fmt.Errorf("decode host.auth.models response: %w", err)
 	}
@@ -1248,13 +1261,13 @@ func pluginRegistration() any {
 			GitHubRepository: "https://github.com/bytehola/modelscope-ratelimit",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "providers", Type: pluginapi.ConfigFieldTypeArray, Description: "监控的提供商名称（必填）。填入顺序决定轮换顺序。示例: [\"modelscope\", \"modelscope-ai\"]"},
-				{Name: "skip_provider_on_429", Type: pluginapi.ConfigFieldTypeBoolean, Description: " 上游 429 时是否跳过该 provider，打开直接轮换到下一个。"},
+				{Name: "skip_provider_on_429", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: " 上游 429 时是否跳过该 provider，打开直接轮换到下一个。"},
 				{Name: "use_responses", Type: pluginapi.ConfigFieldTypeString, Description: "打开 Responses API 接口（填上游模型 name，不是）：填 “*” 或 “true” 表示全部模型；填 “false” 表示关闭；填单个上游模型名表示仅该模型；多个模型写在一行即可，例如 [\"ZhipuAI/GLM-5.2\", \"Qwen/Qwen2.5-72B-Instruct\"] 。"},
-				{Name: "host_base_url", Type: pluginapi.ConfigFieldTypeString, Description: "CPA 链接地址，默认 http://127.0.0.1:8317。"},
+				{Name: "host_base_url", Type: pluginapi.ConfigFieldTypeString, Default: "http://127.0.0.1:8317", Description: "CPA 链接地址，默认 http://127.0.0.1:8317。"},
 				{Name: "management_key", Type: pluginapi.ConfigFieldTypeString, Description: "CPA 管理密钥。（必填）"},
-				{Name: "credential_strategy", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"round-robin", "fill-first"}, Description: "凭据选择策略（仅对监控的 provider 生效）：round-robin=轮询（默认），fill-first=填充优先"},
-				{Name: "insufficient_quota_cooldown", Type: pluginapi.ConfigFieldTypeNumber, Description: "冷却基准秒数（支持小数），默认 0.1。连续失败指数退避×2递增，封顶 60 秒，无抖动。设为 0 完全跳过冷却（429 后立即轮换，不阻塞）。"},
-				{Name: "timezone", Type: pluginapi.ConfigFieldTypeString, Description: "每日 00:00 重置所用时区，默认 Asia/Shanghai。（留空即可）"},
+				{Name: "credential_strategy", Type: pluginapi.ConfigFieldTypeEnum, Default: "round-robin", EnumValues: []string{"round-robin", "fill-first"}, Description: "凭据选择策略（仅对监控的 provider 生效）：round-robin=轮询（默认），fill-first=填充优先"},
+				{Name: "insufficient_quota_cooldown", Type: pluginapi.ConfigFieldTypeNumber, Default: 0.1, Description: "冷却基准秒数（支持小数），默认 0.1。连续失败指数退避×2递增，封顶 60 秒，无抖动。设为 0 完全跳过冷却（429 后立即轮换，不阻塞）。"},
+				{Name: "timezone", Type: pluginapi.ConfigFieldTypeString, Default: "Asia/Shanghai", Description: "每日 00:00 重置所用时区，默认 Asia/Shanghai。（留空即可）"},
 				{Name: "ms_proxy_url", Type: pluginapi.ConfigFieldTypeString, Description: "调试用：Modelscope API 代理地址（如 http://127.0.0.1:8888），留空=直连。"},
 			},
 		},
@@ -1266,7 +1279,7 @@ func pluginRegistration() any {
 			ManagementAPI:             true,
 			ModelRouter:               true,
 			Executor:                  true,
-			ExecutorModelScope:        "both",
+			ExecutorModelScope:        pluginapi.ExecutorModelScopeBoth,
 			ExecutorInputFormats:      []string{"responses"},
 			ExecutorOutputFormats:     []string{"responses"},
 		},
@@ -1274,16 +1287,16 @@ func pluginRegistration() any {
 }
 
 type registrationCapabilities struct {
-	Scheduler                 bool     `json:"scheduler"`
-	ResponseInterceptor       bool     `json:"response_interceptor"`
-	ResponseStreamInterceptor bool     `json:"response_stream_interceptor"`
-	UsagePlugin               bool     `json:"usage_plugin"`
-	ManagementAPI             bool     `json:"management_api"`
-	ModelRouter               bool     `json:"model_router"`
-	Executor                  bool     `json:"executor"`
-	ExecutorModelScope        string   `json:"executor_model_scope"`
-	ExecutorInputFormats      []string `json:"executor_input_formats"`
-	ExecutorOutputFormats     []string `json:"executor_output_formats"`
+	Scheduler                 bool                         `json:"scheduler"`
+	ResponseInterceptor       bool                         `json:"response_interceptor"`
+	ResponseStreamInterceptor bool                         `json:"response_stream_interceptor"`
+	UsagePlugin               bool                         `json:"usage_plugin"`
+	ManagementAPI             bool                         `json:"management_api"`
+	ModelRouter               bool                         `json:"model_router"`
+	Executor                  bool                         `json:"executor"`
+	ExecutorModelScope        pluginapi.ExecutorModelScope `json:"executor_model_scope"`
+	ExecutorInputFormats      []string                     `json:"executor_input_formats"`
+	ExecutorOutputFormats     []string                     `json:"executor_output_formats"`
 }
 
 // ---- 管理 API：一个展示实时禁用列表的资源页 ----
@@ -1627,11 +1640,12 @@ func handleStatusAPI(r managementRequest, api string) managementResponse {
 				// available=0、schedule=exhausted 写死的问题）。schedule 走与余额刷新同一份
 				// scheduleAfterBalance 会优先保留核心层仍有效的禁用原因。
 				updateAccountByMask(mk, func(account *accountSummary) {
+					now := store.Now()
 					account.authID = authID
 					account.Balance = &balanceJSON{
 						Total: b.TotalBalance, Available: b.AvailableBalance, Frozen: b.FrozenAmount,
 					}
-					account.Schedule = scheduleAfterBalance(authID, account.Schedule, b.AvailableBalance, store.Now())
+					setAccountSchedule(account, scheduleAfterBalance(authID, account.Schedule, b.AvailableBalance, now), now)
 				})
 			}
 		}
@@ -1759,11 +1773,15 @@ func errorEnvelope(code, message string) []byte {
 	return raw
 }
 
-// errorEnvelopeWithStatus 构造带 HTTP 状态码的错误信封。宿主解码后还原成
-// rpcPluginError.StatusCode()，于是透传给客户端的就是同一个状态码；宿主也据此按
-// clienterror.IsRequestFault 认定"错误出在请求本身"，不再冷却或轮换其他凭据。
-func errorEnvelopeWithStatus(code, message string, status int) []byte {
-	raw, _ := json.Marshal(pluginabi.Envelope{OK: false, Error: &pluginabi.Error{Code: code, Message: message, HTTPStatus: status}})
+// requestScopedErrorEnvelope 构造请求级错误信封。最新宿主除了读取 HTTPStatus，
+// 还会按 ErrorCodeRequestScoped 跳过凭据冷却与轮换；消息正文仍保留插件自定义的
+// 客户端错误码，避免丢失 data_inspection_failed 等业务语义。
+func requestScopedErrorEnvelope(message string, status int) []byte {
+	raw, _ := json.Marshal(pluginabi.Envelope{OK: false, Error: &pluginabi.Error{
+		Code:       pluginabi.ErrorCodeRequestScoped,
+		Message:    message,
+		HTTPStatus: status,
+	}})
 	return raw
 }
 
@@ -1772,7 +1790,6 @@ func errorEnvelopeWithStatus(code, message string, status int) []byte {
 // （客户端看到 500），行为不变。
 type requestFaultError struct {
 	status  int
-	code    string
 	message string
 }
 
@@ -1786,7 +1803,7 @@ func (e *requestFaultError) StatusCode() int { return e.status }
 func pluginErrorEnvelope(err error) []byte {
 	var fault *requestFaultError
 	if errors.As(err, &fault) && fault != nil {
-		return errorEnvelopeWithStatus(fault.code, fault.message, fault.status)
+		return requestScopedErrorEnvelope(fault.message, fault.status)
 	}
 	return errorEnvelope("plugin_error", err.Error())
 }
@@ -1834,7 +1851,7 @@ func inputContentRejectedError(body string) error {
 	if message == "" {
 		message = detail
 	}
-	return &requestFaultError{status: http.StatusBadRequest, code: contentInspectionErrorCode, message: message}
+	return &requestFaultError{status: http.StatusBadRequest, message: message}
 }
 
 // writeResponse 把信封字节拷贝进宿主提供的 cliproxy_buffer。
@@ -1862,11 +1879,12 @@ type executorRequestWithCallback struct {
 
 // hostHTTPRequest 是 host.http.do 期望的线上格式。
 type hostHTTPRequest struct {
-	Method         string              `json:"method,omitempty"`
-	URL            string              `json:"url,omitempty"`
-	Headers        map[string][]string `json:"headers,omitempty"`
-	Body           []byte              `json:"body,omitempty"`
-	HostCallbackID string              `json:"host_callback_id,omitempty"`
+	Method         string                     `json:"method,omitempty"`
+	URL            string                     `json:"url,omitempty"`
+	Headers        map[string][]string        `json:"headers,omitempty"`
+	Body           []byte                     `json:"body,omitempty"`
+	WireProfile    *pluginapi.HTTPWireProfile `json:"wire_profile,omitempty"`
+	HostCallbackID string                     `json:"host_callback_id,omitempty"`
 }
 
 // hostHTTPResponse 与 pluginapi.HTTPResponse 的 JSON 结构一致。
@@ -1931,6 +1949,7 @@ var hostHTTPDo = func(req pluginapi.HTTPRequest, callbackID string) (hostHTTPRes
 		URL:            req.URL,
 		Headers:        map[string][]string(req.Headers),
 		Body:           req.Body,
+		WireProfile:    req.WireProfile,
 		HostCallbackID: callbackID,
 	})
 	if err != nil {
@@ -1954,6 +1973,7 @@ var hostHTTPDoStream = func(req pluginapi.HTTPRequest, callbackID string) (hostH
 		URL:            req.URL,
 		Headers:        map[string][]string(req.Headers),
 		Body:           req.Body,
+		WireProfile:    req.WireProfile,
 		HostCallbackID: callbackID,
 	})
 	if err != nil {
@@ -2042,6 +2062,34 @@ type rpcStreamCloseRequest struct {
 type rpcHostModelExecutionRequest struct {
 	pluginapi.HostModelExecutionRequest
 	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+// hostModelExecutionRequestFor 把插件执行器上下文转换成最新的 host.model.execute* 载荷。
+// 兼容旧宿主的内部标记头仍然保留；最新宿主再通过 ForcedProvider 直接限制嵌套执行只能
+// 使用当前 provider，避免聊天兜底被宿主改派到别家。
+func hostModelExecutionRequestFor(req executorRequestWithCallback, stream bool) pluginapi.HostModelExecutionRequest {
+	body := req.OriginalRequest
+	if len(body) == 0 {
+		body = req.Payload
+	}
+	forcedProvider := ""
+	if pinnedProvider := strings.TrimSpace(req.Headers.Get(modelscope.PinnedProviderHeader)); pinnedProvider != "" {
+		if strings.HasPrefix(strings.ToLower(pinnedProvider), "openai-compatible-") {
+			forcedProvider = pinnedProvider
+		} else {
+			forcedProvider = "openai-compatible-" + pinnedProvider
+		}
+	}
+	return pluginapi.HostModelExecutionRequest{
+		EntryProtocol:  req.SourceFormat,
+		Model:          req.Model,
+		Stream:         stream,
+		Body:           body,
+		Headers:        req.Headers,
+		Query:          req.Query,
+		Alt:            req.Alt,
+		ForcedProvider: forcedProvider,
+	}
 }
 
 // routeResponsesRequest 把 OpenAI Responses API 请求路由到插件自己的执行器，以便转发给上游
@@ -2465,13 +2513,15 @@ func providerHasUsableCredential(provider string, resolved resolvedEntry) bool {
 // 跳下一家（skip_provider_on_429 开启时才摘进跨请求的 skip 集）。纯粹的 429 与其余 5xx 仍是
 // 逐 key 轮换。
 //
-// 403 + 未验证邮箱（IsUnverifiedAccount）同样可重试：它是账号级条件，池里别的账号能正常服务，
-// 所以本家换下一把 key、本家耗尽再换下一家；命中时该凭据已被当日禁用，后续请求不会再派给它。
-// 这里必须看 body，不能把 403 一律当可重试。
+// 403 账号级限制（未验证邮箱、临时限制、永久黑名单）同样可重试：池里别的账号可能正常服务，
+// 所以本家换下一把 key、本家耗尽再换下一家；命中时该凭据已经被核心状态机禁用。这里必须看 body，
+// 不能把 403 一律当可重试。
 func retryableResponsesFailure(statusCode int, body string) bool {
 	return statusCode == http.StatusTooManyRequests ||
 		statusCode == http.StatusMethodNotAllowed ||
 		statusCode >= http.StatusInternalServerError ||
+		modelscope.IsTemporaryLimit(statusCode, body) ||
+		modelscope.IsBlacklisted(statusCode, body) ||
 		modelscope.IsUnverifiedAccount(statusCode, body)
 }
 
@@ -3126,21 +3176,9 @@ func readHostStream(streamID string, stopAtFirst bool) ([]byte, bool, error) {
 
 // hostModelExecute 把非流式请求交回宿主内置的 provider 路径处理。
 var hostModelExecute = func(req executorRequestWithCallback) (pluginapi.HostModelExecutionResponse, error) {
-	originalBody := req.OriginalRequest
-	if len(originalBody) == 0 {
-		originalBody = req.Payload
-	}
 	payload, err := json.Marshal(rpcHostModelExecutionRequest{
-		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
-			EntryProtocol: req.SourceFormat,
-			Model:         req.Model,
-			Stream:        false,
-			Body:          originalBody,
-			Headers:       req.Headers,
-			Query:         req.Query,
-			Alt:           req.Alt,
-		},
-		HostCallbackID: req.HostCallbackID,
+		HostModelExecutionRequest: hostModelExecutionRequestFor(req, false),
+		HostCallbackID:            req.HostCallbackID,
 	})
 	if err != nil {
 		return pluginapi.HostModelExecutionResponse{}, err
@@ -3158,21 +3196,9 @@ var hostModelExecute = func(req executorRequestWithCallback) (pluginapi.HostMode
 
 // hostModelExecuteStream 把流式请求交回宿主内置的 provider 路径处理。
 var hostModelExecuteStream = func(req executorRequestWithCallback) (pluginapi.HostModelStreamResponse, error) {
-	originalBody := req.OriginalRequest
-	if len(originalBody) == 0 {
-		originalBody = req.Payload
-	}
 	payload, err := json.Marshal(rpcHostModelExecutionRequest{
-		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
-			EntryProtocol: req.SourceFormat,
-			Model:         req.Model,
-			Stream:        true,
-			Body:          originalBody,
-			Headers:       req.Headers,
-			Query:         req.Query,
-			Alt:           req.Alt,
-		},
-		HostCallbackID: req.HostCallbackID,
+		HostModelExecutionRequest: hostModelExecutionRequestFor(req, true),
+		HostCallbackID:            req.HostCallbackID,
 	})
 	if err != nil {
 		return pluginapi.HostModelStreamResponse{}, err

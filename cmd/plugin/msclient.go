@@ -162,24 +162,25 @@ func (c *msClient) rateLimitFetcher(siteBase string) ratelimit.RateLimitFetcher 
 // ---- 管理接口端点（供前端 XHR 调用）----
 
 type accountSummary struct {
-	authID        string       // 宿主调度与用量记录使用的真实 AuthID，仅用于内部状态对齐
-	Index         int          `json:"index"`
-	MaskedKey     string       `json:"maskedKey"`
-	Phone         string       `json:"phone,omitempty"`
-	Site          string       `json:"site"`
-	Name          string       `json:"name"`
-	NickName      string       `json:"nickName"`
-	Email         string       `json:"email"`
-	HavanaID      string       `json:"havanaId"`
-	FromSite      string       `json:"fromSite"`
-	IsRealName    bool         `json:"isRealName"`
-	CheckedIn     bool         `json:"checkedIn"`
-	LastCheckIn   string       `json:"lastCheckIn"`
-	Balance       *balanceJSON `json:"balance"`
-	UsagePerDay   int          `json:"usagePerDay"`
-	TodayConsumed int          `json:"todayConsumed"`
-	Schedule      string       `json:"schedule"`
-	Error         string       `json:"error,omitempty"`
+	authID                string       // 宿主调度与用量记录使用的真实 AuthID，仅用于内部状态对齐
+	Index                 int          `json:"index"`
+	MaskedKey             string       `json:"maskedKey"`
+	Phone                 string       `json:"phone,omitempty"`
+	Site                  string       `json:"site"`
+	Name                  string       `json:"name"`
+	NickName              string       `json:"nickName"`
+	Email                 string       `json:"email"`
+	HavanaID              string       `json:"havanaId"`
+	FromSite              string       `json:"fromSite"`
+	IsRealName            bool         `json:"isRealName"`
+	CheckedIn             bool         `json:"checkedIn"`
+	LastCheckIn           string       `json:"lastCheckIn"`
+	Balance               *balanceJSON `json:"balance"`
+	UsagePerDay           int          `json:"usagePerDay"`
+	TodayConsumed         int          `json:"todayConsumed"`
+	Schedule              string       `json:"schedule"`
+	ScheduleReportedUntil string       `json:"scheduleReportedUntil,omitempty"`
+	Error                 string       `json:"error,omitempty"`
 }
 
 type balanceJSON struct {
@@ -321,10 +322,11 @@ func (c *msClient) fetchBalanceData(a *accountSummary, sessionID, siteBase strin
 		}
 	}
 	// 收尾：按真实余额与核心层禁用事实共同设置 schedule 状态。
+	now := store.Now()
 	if a.Balance == nil {
-		a.Schedule = scheduleAfterBalanceFailure(a.authID, a.Schedule, store.Now())
+		setAccountSchedule(a, scheduleAfterBalanceFailure(a.authID, a.Schedule, now), now)
 	} else {
-		a.Schedule = scheduleAfterBalance(a.authID, a.Schedule, a.Balance.Available, store.Now())
+		setAccountSchedule(a, scheduleAfterBalance(a.authID, a.Schedule, a.Balance.Available, now), now)
 	}
 	if a.Balance != nil && a.Balance.Available <= 0 {
 		if a.Balance.Total == 0 && a.TodayConsumed > 0 {
@@ -365,13 +367,40 @@ var (
 	refreshInProgress bool // 避免重复的后台刷新
 )
 
+const scheduleReportedUntilLayout = "2006-01-02 15:04"
+
+// setAccountSchedule 更新账号调度状态，并从核心层同步临时限制的明确解除时间。只有
+// temporary_limited 会带解除时间；日禁用和永久黑名单保持为空。
+func setAccountSchedule(account *accountSummary, schedule string, now time.Time) {
+	if account == nil {
+		return
+	}
+	account.Schedule = schedule
+	account.ScheduleReportedUntil = ""
+	if account.authID == "" && account.MaskedKey != "" {
+		account.authID = authIDByMask(getResolved(), account.MaskedKey)
+	}
+	if account.authID == "" {
+		return
+	}
+	disabled, reason, _ := store.GlobalDisableDetails(account.authID, now)
+	reportedUntil := store.GlobalReportedUntil(account.authID, now)
+	if disabled && reason == ratelimit.ReasonTemporaryLimit && !reportedUntil.IsZero() {
+		account.ScheduleReportedUntil = reportedUntil.Format(scheduleReportedUntilLayout)
+	}
+}
+
 // scheduleForGlobalDisable 把核心层的全局禁用原因映射为账号页状态。
 func scheduleForGlobalDisable(reason string) string {
 	switch reason {
 	case ratelimit.ReasonUnverified:
 		return "unverified"
+	case ratelimit.ReasonTemporaryLimit:
+		return "temporary_limited"
 	case ratelimit.ReasonUnauthorized:
 		return "unauthorized"
+	case ratelimit.ReasonBlacklisted:
+		return "blacklisted"
 	default:
 		return "exhausted"
 	}
@@ -379,12 +408,12 @@ func scheduleForGlobalDisable(reason string) string {
 
 // scheduleAfterBalance 根据一次成功的余额读取推导账号状态。核心层的全局禁用是调度事实，
 // 优先级高于余额；没有核心禁用时，正余额意味着恢复，零余额意味着耗尽。unauthorized 也可能
-// 来自 login/info 的账号页事实，因此在核心层没有对应记录时仍保留。
+// 来自 login/info 的账号页事实，永久黑名单也必须保留，因此在核心层没有对应记录时二者仍保留。
 func scheduleAfterBalance(authID, current string, available int, now time.Time) string {
 	if disabled, reason := store.GlobalDisableState(authID, now); disabled {
 		return scheduleForGlobalDisable(reason)
 	}
-	if current == "unauthorized" {
+	if current == "unauthorized" || current == "blacklisted" {
 		return current
 	}
 	if available <= 0 {
@@ -393,13 +422,14 @@ func scheduleAfterBalance(authID, current string, available int, now time.Time) 
 	return "normal"
 }
 
-// scheduleAfterBalanceFailure 保留仍有效的失败状态。unverified 是当日核心禁用，跨日后必须
-// 立刻退出；exhausted 则可能是上一次成功余额读取得到的事实，不能在读取失败时擅自恢复。
+// scheduleAfterBalanceFailure 保留仍有效的失败状态。unverified / temporary_limited 都是有时效
+// 的核心禁用，过期后必须立刻退出；exhausted 则可能是上一次成功余额读取得到的事实，不能在读取
+// 失败时擅自恢复。
 func scheduleAfterBalanceFailure(authID, current string, now time.Time) string {
 	if disabled, reason := store.GlobalDisableState(authID, now); disabled {
 		return scheduleForGlobalDisable(reason)
 	}
-	if current == "unverified" {
+	if current == "unverified" || current == "temporary_limited" {
 		return "normal"
 	}
 	return current
@@ -412,10 +442,10 @@ func reconcileAccountSchedule(account *accountSummary, now time.Time) {
 		return
 	}
 	if account.Balance != nil {
-		account.Schedule = scheduleAfterBalance(account.authID, account.Schedule, account.Balance.Available, now)
+		setAccountSchedule(account, scheduleAfterBalance(account.authID, account.Schedule, account.Balance.Available, now), now)
 		return
 	}
-	account.Schedule = scheduleAfterBalanceFailure(account.authID, account.Schedule, now)
+	setAccountSchedule(account, scheduleAfterBalanceFailure(account.authID, account.Schedule, now), now)
 }
 
 func reconcileAccountSummaries(accounts []accountSummary, now time.Time) []accountSummary {
@@ -460,17 +490,19 @@ func (c *msClient) fetchAccountBalanceOnly(idx int, authID, sessionID, siteBase,
 		if json.Unmarshal(bRaw, &b) == nil {
 			a.Balance = &balanceJSON{Total: b.TotalBalance, Available: b.AvailableBalance, Frozen: b.FrozenAmount}
 			balanceKnown = true
-			a.Schedule = scheduleAfterBalance(authID, a.Schedule, b.AvailableBalance, store.Now())
 		}
-	}
-	if !balanceKnown {
-		a.Schedule = scheduleAfterBalanceFailure(authID, a.Schedule, store.Now())
 	}
 	if rlErr == nil && rlSc == 200 {
 		var rl ratelimit.InferenceRateLimit
 		if json.Unmarshal(rlRaw, &rl) == nil {
 			a.UsagePerDay = rl.CurrentUsagePerDay
 		}
+	}
+	now := store.Now()
+	if balanceKnown {
+		setAccountSchedule(&a, scheduleAfterBalance(authID, a.Schedule, a.Balance.Available, now), now)
+	} else {
+		setAccountSchedule(&a, scheduleAfterBalanceFailure(authID, a.Schedule, now), now)
 	}
 	return a
 }
@@ -533,10 +565,10 @@ func refreshAccountsCache(resolved resolvedEntry) []accountSummary {
 				switch {
 				case !ok:
 					s = mc.fetchLoginInfo(i, authID, sid, sbCopy, siteCopy)
-				case ex.Schedule == "unauthorized":
-					// 密钥失效的凭据要等到全量取数（插件重载，或管理中心"全部签到"）才有意义重探：
-					// 那把 session 已经被判死，后台每 30 分钟再打一次只是撞同一个 401/403。沿用现有
-					// 快照，连 Balance 一起复制，避免与已交出的旧切片共享同一个对象。
+				case ex.Schedule == "unauthorized" || ex.Schedule == "blacklisted":
+					// 密钥失效和永久黑名单都要等到全量取数（插件重载，或管理中心"全部签到"）才有意义
+					// 重探：那把 session 已经被判死，后台每 30 分钟再打一次只会重复撞同一个 401/403。
+					// 沿用现有快照，连 Balance 一起复制，避免与已交出的旧切片共享同一个对象。
 					s = *ex
 					if s.Balance != nil {
 						balanceCopy := *s.Balance
@@ -660,7 +692,7 @@ func updateAccountByMask(maskedKey string, mutate func(*accountSummary)) bool {
 // 429 + insufficient balance 时调用它，让前端不必等下一次刷新就能看到真实的余额状态。
 func markAccountExhausted(maskedKey string) {
 	updateAccountByMask(maskedKey, func(account *accountSummary) {
-		account.Schedule = "exhausted"
+		setAccountSchedule(account, "exhausted", store.Now())
 		// updateAccountByMask 已经把 Balance 复制成私有对象，这里直接替换指针即可。
 		total := 0
 		if account.Balance != nil {
@@ -676,7 +708,21 @@ func markAccountExhausted(maskedKey string) {
 // 它只改状态、不碰余额：未验证邮箱不是余额问题，把余额写成 0 会让前端看到假数据。
 func markAccountUnverified(maskedKey string) {
 	updateAccountByMask(maskedKey, func(account *accountSummary) {
-		account.Schedule = "unverified"
+		setAccountSchedule(account, "unverified", store.Now())
+	})
+}
+
+// markAccountTemporaryLimit 把该账号标记为服务端临时限制。余额仍然有效，只暂停推理调度。
+func markAccountTemporaryLimit(maskedKey string) {
+	updateAccountByMask(maskedKey, func(account *accountSummary) {
+		setAccountSchedule(account, "temporary_limited", store.Now())
+	})
+}
+
+// markAccountBlacklisted 把该账号标记为永久黑名单。除非插件重载，否则不会自动恢复调度。
+func markAccountBlacklisted(maskedKey string) {
+	updateAccountByMask(maskedKey, func(account *accountSummary) {
+		setAccountSchedule(account, "blacklisted", store.Now())
 	})
 }
 
@@ -825,13 +871,14 @@ func getStaleAccountsCache() []accountSummary {
 	return reconcileAccountSummaries(accounts, store.Now())
 }
 
-// unauthorizedMaskedKeys 返回账号缓存里已被判定"密钥失效"的账号（maskedKey 集合）。
+// permanentlyDisabledMaskedKeys 返回账号缓存里在插件重载前不会恢复的账号（maskedKey 集合），
+// 包括密钥失效与永久黑名单。
 //
 // 这些凭据在插件重载之前不会恢复，所以后台缓存刷新与午夜签到都不再探测它们：重探只能走全量取数
-// （reconfigure，或管理中心"全部签到"触发的清缓存 + 全量刷新）。余额归零（exhausted）与未验证
-// 邮箱（unverified）刻意不在其列：前者的余额探测正是"已恢复"的判定手段，后者只禁用推理、余额仍然
-// 值得显示。
-func unauthorizedMaskedKeys() map[string]struct{} {
+// （reconfigure，或管理中心"全部签到"触发的清缓存 + 全量刷新）。余额归零（exhausted）、未验证
+// 邮箱（unverified）和临时限制（temporary_limited）刻意不在其列，因为它们仍需要探测恢复边界；
+// 永久黑名单则与 unauthorized 一样不再白打上游。
+func permanentlyDisabledMaskedKeys() map[string]struct{} {
 	accountsCacheMu.Lock()
 	defer accountsCacheMu.Unlock()
 	if len(accountsCache.results) == 0 {
@@ -839,7 +886,7 @@ func unauthorizedMaskedKeys() map[string]struct{} {
 	}
 	out := make(map[string]struct{}, len(accountsCache.results))
 	for _, account := range accountsCache.results {
-		if account.Schedule == "unauthorized" {
+		if account.Schedule == "unauthorized" || account.Schedule == "blacklisted" {
 			out[account.MaskedKey] = struct{}{}
 		}
 	}

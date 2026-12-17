@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	modelscope "modelscope-ratelimit/internal/ratelimit"
 )
 
@@ -198,8 +198,11 @@ func TestPluginErrorEnvelopeKeepsRequestFaultStatus(t *testing.T) {
 	if envelope.OK || envelope.Error == nil {
 		t.Fatalf("want an error envelope, got %s", string(mustJSONMarshal(envelope)))
 	}
-	if envelope.Error.Code != contentInspectionErrorCode {
-		t.Fatalf("envelope code = %q, want %q", envelope.Error.Code, contentInspectionErrorCode)
+	if envelope.Error.Code != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("envelope code = %q, want %q", envelope.Error.Code, pluginabi.ErrorCodeRequestScoped)
+	}
+	if !envelope.Error.IsRequestScoped() {
+		t.Fatalf("envelope error must be request-scoped: %+v", envelope.Error)
 	}
 	if envelope.Error.HTTPStatus != http.StatusBadRequest {
 		t.Fatalf("envelope http_status = %d, want 400", envelope.Error.HTTPStatus)

@@ -1,7 +1,9 @@
 package ratelimit
 
 import (
+	"bytes"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -10,6 +12,8 @@ import (
 // 流拦截器（仅响应头阶段）和用量钩子共用的唯一判定入口。
 //
 //   - 429 + "insufficient balance" => 当日全局禁用（魔粒已耗尽）。
+//   - 403 + 临时限制文案 => 禁用至文案所示日期次日 00:00。
+//   - 403 + 永久黑名单 => 禁用直到插件重载。
 //   - 403 + "未验证邮箱" => 当日全局禁用（账号没完成邮箱验证，魔粒不可用）。
 func (s *Store) ApplyRateLimit(authID, model string, headers map[string][]string, statusCode int, body string, now time.Time) {
 	if authID == "" {
@@ -23,6 +27,19 @@ func (s *Store) ApplyRateLimit(authID, model string, headers map[string][]string
 	if IsInsufficientBalance(statusCode, body) {
 		s.recordSeen([]string{authID})
 		s.disableGlobal(authID, model, now)
+		return
+	}
+	// 永久黑名单比任何日禁用都更严格：命中后跨午夜、跨自然日都不会自动恢复，只能等插件重载。
+	if IsBlacklisted(statusCode, body) {
+		s.recordSeen([]string{authID})
+		s.disableBlacklisted(authID, model, now)
+		return
+	}
+	// 临时限制文案给出被限制到的日期。按产品语义锁到该日期次日 00:00，
+	// 因而限制日当天即使只剩凌晨几个小时，也仍会覆盖整个自然日。
+	if window, ok := s.TemporaryLimitWindow(statusCode, body, now); ok {
+		s.recordSeen([]string{authID})
+		s.DisableTemporaryLimit(authID, model, window, now)
 		return
 	}
 	// 403 + 未验证邮箱同样是账号级事实：完成验证之前这个账号的魔粒确实不可用，它不是速率窗口。
@@ -293,6 +310,64 @@ func IsInsufficientBalance(statusCode int, body string) bool {
 	return strings.Contains(strings.ToLower(body), "insufficient balance")
 }
 
+const temporaryLimitMarker = "魔粒限制使用至"
+
+var temporaryLimitPattern = regexp.MustCompile(`魔粒限制使用至\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})`)
+
+// IsTemporaryLimit 判断一次失败是否是 403 + Modelscope 临时限制文案。具体解除时间由
+// Store.TemporaryLimitUntil 按插件配置时区解析。
+func IsTemporaryLimit(statusCode int, body string) bool {
+	return statusCode == 403 && strings.Contains(body, temporaryLimitMarker)
+}
+
+// TemporaryLimitWindow 同时保留服务端文案时间与实际调度解除时间。页面展示前者；调度器使用后者。
+type TemporaryLimitWindow struct {
+	ReportedUntil time.Time
+	ReleaseUntil  time.Time
+}
+
+// TemporaryLimitUntil 返回临时限制在调度器中的实际解除时刻。
+func (s *Store) TemporaryLimitUntil(statusCode int, body string, now time.Time) (time.Time, bool) {
+	window, ok := s.TemporaryLimitWindow(statusCode, body, now)
+	return window.ReleaseUntil, ok
+}
+
+// TemporaryLimitWindow 解析“魔粒限制使用至 YYYY-MM-DD HH:MM”。ReportedUntil 保留服务器文案
+// 时间；ReleaseUntil 按业务规则取限制日次日 00:00。文案带标记但日期无法解析时，只保守禁用当前
+// 自然日剩余时间，避免继续轮换同一账号。
+func (s *Store) TemporaryLimitWindow(statusCode int, body string, now time.Time) (TemporaryLimitWindow, bool) {
+	if !IsTemporaryLimit(statusCode, body) {
+		return TemporaryLimitWindow{}, false
+	}
+	loc := s.location()
+	window := TemporaryLimitWindow{ReleaseUntil: nextMidnight(now, loc)}
+	match := temporaryLimitPattern.FindStringSubmatch(body)
+	if len(match) != 2 {
+		return window, true
+	}
+	reportedUntil, err := time.ParseInLocation("2006-01-02 15:04", strings.Join(strings.Fields(match[1]), " "), loc)
+	if err != nil {
+		return window, true
+	}
+	window.ReportedUntil = reportedUntil
+	year, month, day := reportedUntil.Date()
+	releaseUntil := time.Date(year, month, day+1, 0, 0, 0, 0, loc)
+	if releaseUntil.After(now) {
+		window.ReleaseUntil = releaseUntil
+	}
+	return window, true
+}
+
+// IsBlacklisted 判断一次失败是否是 403 + "账号因可疑活动被永久拉黑"。
+// 必须同时命中 blacklisted 与 suspicious activities，避免把普通内容黑名单文案当成账号封禁。
+func IsBlacklisted(statusCode int, body string) bool {
+	if statusCode != 403 || body == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "blacklisted") && strings.Contains(lower, "suspicious activities")
+}
+
 // unverifiedAccountMarkers 是上游"账号未完成邮箱验证"的 403 文案特征（大小写不敏感子串）。
 // 实测文案形如 "For account security, please complete your profile via email verification.
 // ModelScope Magicubes is only available to verified accounts. Please refer to
@@ -393,6 +468,7 @@ func (s *Store) OnResponse(req ResponseInterceptRequest) ResponseInterceptRespon
 }
 
 const (
+	// responsesRateLimitTailBytes 只用于没有 RequestID 的旧宿主 HistoryChunks 窗口。
 	responsesRateLimitTailBytes        = 64 << 10
 	responsesRateLimitStreamTTL        = 10 * time.Minute
 	responsesRateLimitStreamPruneEvery = time.Minute
@@ -420,30 +496,6 @@ func responsesRateLimitHistoryWindow(history [][]byte, body []byte) string {
 	}
 	window.Write(body)
 	return window.String()
-}
-
-func latestResponsesRateLimitTerminalIndex(body string) int {
-	latest := -1
-	for _, marker := range []string{
-		`"response.completed"`,
-		`"response.incomplete"`,
-		`"response.failed"`,
-		"[DONE]",
-	} {
-		if index := strings.LastIndex(body, marker); index > latest {
-			latest = index
-		}
-	}
-	return latest
-}
-
-func responsesRateLimitTerminalEvent(body string) bool {
-	terminalIndex := latestResponsesRateLimitTerminalIndex(body)
-	if terminalIndex < 0 {
-		return false
-	}
-	afterTerminal := body[terminalIndex:]
-	return strings.Contains(afterTerminal, "\n\n") || strings.Contains(afterTerminal, "\r\n\r\n")
 }
 
 func (s *Store) resetStreamDetection(requestID string) {
@@ -481,12 +533,29 @@ func (s *Store) pruneStreamDetections(now time.Time) {
 	s.streamDetectionMu.Unlock()
 }
 
-// responsesRateLimitDetectionBody 返回本次流块的连续判据窗口。新宿主通过 RequestID
-// 标识同一个流，插件按请求保存 64 KiB 滚动尾部，因此不依赖 schema 6 已移除的
-// HistoryChunks；旧宿主没有 RequestID 时继续使用宿主提供的 HistoryChunks。
-func (s *Store) responsesRateLimitDetectionBody(req StreamChunkInterceptRequest) string {
+var (
+	responseFailedToken         = []byte(`"response.failed"`)
+	rateLimitExceededToken      = []byte(`"rate_limit_exceeded"`)
+	insufficientQuotaToken      = []byte(`"insufficient_quota"`)
+	streamDetectionOverlap      = len(rateLimitExceededToken) - 1
+	responsesStreamBoundaryCRLF = []byte("\r\n\r\n")
+)
+
+type responsesRateLimitDetection struct {
+	rateLimited    bool
+	poolLevelQuota bool
+}
+
+// responsesRateLimitDetection 增量扫描本次流块。新宿主通过 RequestID 标识同一个流，插件只保留
+// 足够覆盖跨块标记的尾部和小型事件状态，不再为每个分块重建并全量扫描 64 KiB 历史窗口。
+// 旧宿主没有 RequestID 时继续使用宿主提供的 HistoryChunks。
+func (s *Store) responsesRateLimitDetection(req StreamChunkInterceptRequest) responsesRateLimitDetection {
 	if req.RequestID == "" {
-		return responsesRateLimitHistoryWindow(req.HistoryChunks, req.Body)
+		body := responsesRateLimitHistoryWindow(req.HistoryChunks, req.Body)
+		return responsesRateLimitDetection{
+			rateLimited:    IsResponsesRateLimitExceeded(body),
+			poolLevelQuota: IsPoolLevelQuotaExhausted(body),
+		}
 	}
 
 	now := s.now()
@@ -497,25 +566,81 @@ func (s *Store) responsesRateLimitDetectionBody(req StreamChunkInterceptRequest)
 	}
 	s.pruneStreamDetectionsLocked(now)
 
-	previous := s.streamDetections[req.RequestID]
-	combined := make([]byte, 0, len(previous.tail)+len(req.Body))
-	combined = append(combined, previous.tail...)
-	combined = append(combined, req.Body...)
-
-	tail := combined
-	if len(tail) > responsesRateLimitTailBytes {
-		tail = tail[len(tail)-responsesRateLimitTailBytes:]
-	}
-	body := string(combined)
-	if responsesRateLimitTerminalEvent(body) {
+	state := s.streamDetections[req.RequestID]
+	detection := scanResponsesStreamChunk(&state, req.Body, now)
+	if len(state.markerTail) == 0 && !state.responseFailed && !state.rateLimitExceeded && !state.poolLevelQuota {
 		delete(s.streamDetections, req.RequestID)
-		return body
+	} else {
+		s.streamDetections[req.RequestID] = state
 	}
-	s.streamDetections[req.RequestID] = streamDetectionState{
-		tail:      append([]byte(nil), tail...),
-		updatedAt: now,
+	return detection
+}
+
+func scanResponsesStreamChunk(state *streamDetectionState, chunk []byte, now time.Time) responsesRateLimitDetection {
+	data := make([]byte, 0, len(state.markerTail)+len(chunk))
+	data = append(data, state.markerTail...)
+	data = append(data, chunk...)
+	state.markerTail = nil
+
+	var detection responsesRateLimitDetection
+	cursor := 0
+	for {
+		boundaryStart, boundaryEnd := nextResponsesStreamBoundary(data, cursor)
+		if boundaryStart < 0 {
+			break
+		}
+		updateResponsesStreamMarkers(state, data[cursor:boundaryEnd])
+		detection.merge(evaluateResponsesStreamEvent(state))
+		*state = streamDetectionState{updatedAt: now}
+		cursor = boundaryEnd
 	}
-	return body
+
+	if cursor < len(data) {
+		updateResponsesStreamMarkers(state, data[cursor:])
+		detection.merge(evaluateResponsesStreamEvent(state))
+		state.markerTail = copyMarkerTail(data[cursor:])
+	}
+	state.updatedAt = now
+	return detection
+}
+
+func nextResponsesStreamBoundary(data []byte, start int) (int, int) {
+	for index := start; index < len(data); index++ {
+		if data[index] == '\n' && index+1 < len(data) && data[index+1] == '\n' {
+			return index, index + 2
+		}
+		if data[index] == '\r' && index+len(responsesStreamBoundaryCRLF) <= len(data) &&
+			bytes.Equal(data[index:index+len(responsesStreamBoundaryCRLF)], responsesStreamBoundaryCRLF) {
+			return index, index + len(responsesStreamBoundaryCRLF)
+		}
+	}
+	return -1, -1
+}
+
+func updateResponsesStreamMarkers(state *streamDetectionState, event []byte) {
+	state.responseFailed = state.responseFailed || bytes.Contains(event, responseFailedToken)
+	state.rateLimitExceeded = state.rateLimitExceeded || bytes.Contains(event, rateLimitExceededToken)
+	state.poolLevelQuota = state.poolLevelQuota || bytes.Contains(event, insufficientQuotaToken)
+}
+
+func evaluateResponsesStreamEvent(state *streamDetectionState) responsesRateLimitDetection {
+	if state.rateLimitApplied || !state.responseFailed || !state.rateLimitExceeded {
+		return responsesRateLimitDetection{}
+	}
+	state.rateLimitApplied = true
+	return responsesRateLimitDetection{rateLimited: true, poolLevelQuota: state.poolLevelQuota}
+}
+
+func copyMarkerTail(event []byte) []byte {
+	if len(event) > streamDetectionOverlap {
+		event = event[len(event)-streamDetectionOverlap:]
+	}
+	return append([]byte(nil), event...)
+}
+
+func (d *responsesRateLimitDetection) merge(other responsesRateLimitDetection) {
+	d.rateLimited = d.rateLimited || other.rateLimited
+	d.poolLevelQuota = d.poolLevelQuota || other.poolLevelQuota
 }
 
 // OnStreamChunk 处理 response.intercept_stream_chunk。只有仅带头信息的初始化调用
@@ -527,17 +652,17 @@ func (s *Store) OnStreamChunk(req StreamChunkInterceptRequest) StreamChunkInterc
 		s.ApplyRateLimit(authID, req.Model, req.ResponseHeaders, 0, "", s.now())
 		return StreamChunkInterceptResponse{}
 	}
-	body := s.responsesRateLimitDetectionBody(req)
-	if IsResponsesRateLimitExceeded(body) {
+	detection := s.responsesRateLimitDetection(req)
+	if detection.rateLimited {
 		authID := AuthIDFromMetadata(req.Metadata)
 		if s.consumeResponsesRateLimitApplied(authID, s.now()) {
 			return StreamChunkInterceptResponse{}
 		}
-		s.ApplyResponsesRateLimit(
+		s.applyResponsesRateLimit(
 			authID,
 			ProviderFromMetadata(req.Metadata),
 			req.RequestedModel,
-			body,
+			detection.poolLevelQuota,
 			s.now(),
 		)
 	}
@@ -552,6 +677,10 @@ func (s *Store) OnStreamChunk(req StreamChunkInterceptRequest) StreamChunkInterc
 // 轮换：一次 key 级失败就换 provider 会在第一家还剩大量可用凭据时，把请求交给另一家的另一个上
 // 游模型。
 func (s *Store) ApplyResponsesRateLimit(authID, provider, model, body string, now time.Time) {
+	s.applyResponsesRateLimit(authID, provider, model, IsPoolLevelQuotaExhausted(body), now)
+}
+
+func (s *Store) applyResponsesRateLimit(authID, provider, model string, poolLevelQuota bool, now time.Time) {
 	if authID == "" {
 		return
 	}
@@ -562,14 +691,16 @@ func (s *Store) ApplyResponsesRateLimit(authID, provider, model, body string, no
 	cfg := s.config()
 	s.recordSeen([]string{authID})
 	s.recordRateLimit()
-	if cfg.SkipProviderOn429 && IsPoolLevelQuotaExhausted(body) {
+	if cfg.SkipProviderOn429 && poolLevelQuota {
 		// 池级额度耗尽：整家进 skip 集，latch 到任意一次 200 为止。
 		if provider != "" {
 			s.SetSkipProvider(extractProviderName(provider))
 		}
 	} else {
 		// key 级速率窗口（或跳过模式关闭）：只冷却这一把 key，本家剩下的 key 继续轮换。
-		s.ApplyInsufficientQuotaCooldown(authID, model, 200, body, now)
+		if cfg.InsufficientQuotaCooldown > 0 {
+			s.setCooldown(authID, cfg.InsufficientQuotaCooldown, now)
+		}
 	}
 	// 两个标记无条件落账：这类失败以 HTTP 200 送达，否则随后的用量钩子会把它当成健康响应，
 	// 把刚设好的 skip 与退避清掉。

@@ -2,24 +2,24 @@
 
 > CLIProxyAPI 的 Modelscope 限流插件：限额账号禁用、凭据轮换、魔粒监控与自动签到。
 
-![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)
-![CLIProxyAPI](https://img.shields.io/badge/CLIProxyAPI-v8.1.2+-blue)
+![Go](https://img.shields.io/badge/Go-1.26.10+-00ADD8?logo=go&logoColor=white)
+![CLIProxyAPI](https://img.shields.io/badge/CLIProxyAPI-v8.1.29+-blue)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 ![Build](https://img.shields.io/badge/build-c--shared-black)
-![Version](https://img.shields.io/badge/version-2.4.15-green)
+![Version](https://img.shields.io/badge/version-2.4.19-green)
 
 ## 核心特性
 - 🎲 **自动签到 + 魔粒监控**：每日 00:00 签到领取魔粒，定时拉取余额与消费流水。
 - 📊 **状态页**：管理中心查看余额、消耗，5 秒刷新。
-- 🔴 **限额账号禁用**：魔粒耗尽（429 `insufficient balance`）与账号未验证邮箱（403）都当日禁用该账号，次日 00:00（按配置时区）自动恢复，调度跳过禁用凭据；同一原始 api key 挂在多家 provider 名下时会一起禁用，本请求内继续换下一把可用 key。
+- 🔴 **账号级禁用**：魔粒耗尽（429 `insufficient balance`）与未验证邮箱（403）当日禁用；临时限制（403 `魔粒限制使用至 ...`）锁到限制日次日 00:00；永久黑名单持续到插件重载。同一原始 api key 挂在多家 provider 名下时会一起禁用，本请求内继续换下一把可用 key。
 - 🔁 **凭据轮换**：支持 `round-robin` / `fill-first`。
 - 🧪 **use_responses 透传**：填上游模型 `name` 命中即透传 Respnses API。
 - 📜 **日志接入宿主**：插件日志经 `host.log` 写入 CPA 自己的日志文件，`GET /v0/management/logs` 与管理中心可直接检索；明细调度为 debug 级，需打开 CPA 调试模式。
-- 🧩 **协议自动协商**：按宿主能力协商到最高 schema 6；新版宿主省略逐块重复请求体和历史窗口，跨块限流检测由插件自行维护。
+- 🧩 **协议自动协商**：按宿主能力协商到最高 schema 6；新版宿主省略逐块重复请求体和历史窗口，跨块限流检测由插件按 SSE 事件增量维护。
 
 ## 快速开始
 
-依赖：Go ≥ 1.26、CGO + C 编译器、CLIProxyAPI v7.2.51+；跨平台交叉编译需 [zig](https://ziglang.org/) 0.13+。
+依赖：Go ≥ 1.26.10、CGO + C 编译器、CLIProxyAPI v8.1.29+；跨平台交叉编译需 [zig](https://ziglang.org/) 0.13+。
 
 ```bash
 git clone https://github.com/bytehola/modelscope-ratelimit.git
@@ -28,6 +28,7 @@ bash build.sh            # 原生动态库
 bash build.sh windows    # 交叉编译 Windows/amd64 .dll
 bash build.sh all        # 原生 + Windows
 bash build.sh test       # 核心单测（含 -race）
+bash build.sh bench      # 核心层与胶水层基准测试
 ```
 
 产物名必须为 `modelscope-ratelimit.so/.dll/.dylib`，放入宿主 `plugins/<GOOS>/<GOARCH>/`。

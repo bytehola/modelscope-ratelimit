@@ -44,6 +44,7 @@ func TestAccountScheduleReconciliation(t *testing.T) {
 		{"核心日禁用压过余额恢复", "auth-exhausted", "normal", 500, true, "exhausted"},
 		{"余额失败保留已确认 exhausted", "auth-normal", "exhausted", 0, false, "exhausted"},
 		{"余额失败清除已过期的 unverified", "auth-normal", "unverified", 0, false, "normal"},
+		{"余额失败清除已过期的 temporary_limited", "auth-normal", "temporary_limited", 0, false, "normal"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	modelscope "modelscope-ratelimit/internal/ratelimit"
 )
 
@@ -1553,6 +1553,34 @@ func TestExecuteResponsesPassthroughChatFallbackPinsProvider(t *testing.T) {
 	}
 	if got := req.Headers.Get(modelscope.PinnedProviderHeader); got != "" {
 		t.Fatalf("the executor must not mutate the caller's headers, found %q", got)
+	}
+}
+
+// 最新宿主支持在 host.model.execute 上直接声明 ForcedProvider。聊天兜底必须同时使用该字段
+// 和兼容旧宿主的内部标记头，确保宿主只会在当前 provider 内继续选 key。
+func TestHostModelExecutionRequestForcesPinnedProvider(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		req := executorTestRequest(stream)
+		req.Model = "glm-5.2"
+		req.Headers = http.Header{
+			"X-Client-Marker":               {"keep-me"},
+			modelscope.PinnedProviderHeader: {"modelscope-my"},
+		}
+
+		got := hostModelExecutionRequestFor(req, stream)
+
+		if got.ForcedProvider != "openai-compatible-modelscope-my" {
+			t.Fatalf("stream=%t ForcedProvider = %q, want openai-compatible-modelscope-my", stream, got.ForcedProvider)
+		}
+		if got.EntryProtocol != req.SourceFormat || got.Model != req.Model || got.Stream != stream {
+			t.Fatalf("stream=%t host model request lost basic fields: %+v", stream, got)
+		}
+		if string(got.Body) != string(req.OriginalRequest) {
+			t.Fatalf("stream=%t host model request body = %s, want %s", stream, got.Body, req.OriginalRequest)
+		}
+		if got.Headers.Get("X-Client-Marker") != "keep-me" {
+			t.Fatalf("stream=%t client header was not preserved: %+v", stream, got.Headers)
+		}
 	}
 }
 

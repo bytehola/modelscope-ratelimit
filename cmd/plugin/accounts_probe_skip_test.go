@@ -8,28 +8,33 @@ import (
 	modelscope "modelscope-ratelimit/internal/ratelimit"
 )
 
-// TestUnauthorizedMaskedKeys 守住"密钥失效集合"的来源：只有 unauthorized 进集合，日禁用的
-// exhausted / unverified 不进 —— 前者的余额探测正是"已恢复"的判定手段，必须继续打。
+// TestUnauthorizedMaskedKeys 守住不再探测的长期死号集合：unauthorized 与 blacklisted 进集合；
+// exhausted / unverified / temporary_limited 不进，因为它们仍依赖余额或时间边界判断恢复。
 func TestUnauthorizedMaskedKeys(t *testing.T) {
 	seedAccountsCache(t,
 		accountSummary{MaskedKey: "masked-live", Schedule: "normal"},
 		accountSummary{MaskedKey: "masked-dead", Schedule: "unauthorized"},
+		accountSummary{MaskedKey: "masked-blacklisted", Schedule: "blacklisted"},
 		accountSummary{MaskedKey: "masked-empty", Schedule: "exhausted"},
 		accountSummary{MaskedKey: "masked-unverified", Schedule: "unverified"},
+		accountSummary{MaskedKey: "masked-temporary", Schedule: "temporary_limited"},
 	)
 
-	dead := unauthorizedMaskedKeys()
-	if len(dead) != 1 {
-		t.Fatalf("unauthorizedMaskedKeys() = %v, want only the unauthorized account", dead)
+	dead := permanentlyDisabledMaskedKeys()
+	if len(dead) != 2 {
+		t.Fatalf("permanentlyDisabledMaskedKeys() = %v, want unauthorized and blacklisted accounts", dead)
 	}
 	if _, ok := dead["masked-dead"]; !ok {
-		t.Fatalf("unauthorizedMaskedKeys() = %v, want masked-dead", dead)
+		t.Fatalf("permanentlyDisabledMaskedKeys() = %v, want masked-dead", dead)
+	}
+	if _, ok := dead["masked-blacklisted"]; !ok {
+		t.Fatalf("permanentlyDisabledMaskedKeys() = %v, want masked-blacklisted", dead)
 	}
 }
 
 // TestRefreshAccountsCacheSkipsUnauthorizedAccounts 守住判死的凭据不再被后台探测：每 30 分钟的
-// 缓存刷新不该再打密钥失效账号的余额与限流，直接把现有快照沿用下去。要重探只能走全量取数
-// （reconfigure，或管理中心"全部签到"触发的 clearAllCaches + 全量刷新）。
+// 缓存刷新不该再打密钥失效或永久黑名单账号的余额与限流，直接把现有快照沿用下去。要重探只能走
+// 全量取数（reconfigure，或管理中心"全部签到"触发的 clearAllCaches + 全量刷新）。
 func TestRefreshAccountsCacheSkipsUnauthorizedAccounts(t *testing.T) {
 	originalStore := store
 	store = modelscope.NewStore(stderrLogger{})
@@ -44,25 +49,36 @@ func TestRefreshAccountsCacheSkipsUnauthorizedAccounts(t *testing.T) {
 	})
 
 	const (
-		liveAuthID  = "a1"
-		liveRawKey  = "ms-key-live-AAAA"
-		deadAuthID  = "a2"
-		deadRawKey  = "ms-key-dead-BBBB"
-		alphaSite   = "https://alpha.example"
-		deadBalance = 42
-		liveBalance = 77
+		liveAuthID         = "a1"
+		liveRawKey         = "ms-key-live-AAAA"
+		deadAuthID         = "a2"
+		deadRawKey         = "ms-key-dead-BBBB"
+		blacklistedAuthID  = "a3"
+		blacklistedRawKey  = "ms-key-blacklisted-CCCC"
+		alphaSite          = "https://alpha.example"
+		deadBalance        = 42
+		blacklistedBalance = 24
+		liveBalance        = 77
 	)
 	routes := map[string]map[string]string{"alpha": {"probe-model": "vendor/Probe-Model"}}
 	resolvedMu.Lock()
 	resolvedCache = resolvedEntry{
-		masked:         map[string]string{liveAuthID: maskKey(liveRawKey), deadAuthID: maskKey(deadRawKey)},
-		raw:            map[string]string{liveAuthID: liveRawKey, deadAuthID: deadRawKey},
-		siteBase:       map[string]string{liveAuthID: alphaSite, deadAuthID: alphaSite},
-		baseURL:        map[string]string{liveAuthID: alphaSite + "/v1", deadAuthID: alphaSite + "/v1"},
+		masked: map[string]string{
+			liveAuthID: maskKey(liveRawKey), deadAuthID: maskKey(deadRawKey), blacklistedAuthID: maskKey(blacklistedRawKey),
+		},
+		raw: map[string]string{
+			liveAuthID: liveRawKey, deadAuthID: deadRawKey, blacklistedAuthID: blacklistedRawKey,
+		},
+		siteBase: map[string]string{
+			liveAuthID: alphaSite, deadAuthID: alphaSite, blacklistedAuthID: alphaSite,
+		},
+		baseURL: map[string]string{
+			liveAuthID: alphaSite + "/v1", deadAuthID: alphaSite + "/v1", blacklistedAuthID: alphaSite + "/v1",
+		},
 		routeToName:    routes,
 		nameToRoute:    withRouteIndex(routes),
-		providerOrder:  map[string][]string{"alpha": {liveAuthID, deadAuthID}},
-		dedupedAuthIDs: []string{liveAuthID, deadAuthID},
+		providerOrder:  map[string][]string{"alpha": {liveAuthID, deadAuthID, blacklistedAuthID}},
+		dedupedAuthIDs: []string{liveAuthID, deadAuthID, blacklistedAuthID},
 		at:             time.Now(),
 	}
 	resolvedMu.Unlock()
@@ -77,14 +93,15 @@ func TestRefreshAccountsCacheSkipsUnauthorizedAccounts(t *testing.T) {
 	seedAccountsCache(t,
 		accountSummary{MaskedKey: maskKey(liveRawKey), Schedule: "normal", Balance: &balanceJSON{Total: 100, Available: 1}},
 		accountSummary{MaskedKey: maskKey(deadRawKey), Schedule: "unauthorized", Balance: &balanceJSON{Total: 100, Available: deadBalance}},
+		accountSummary{MaskedKey: maskKey(blacklistedRawKey), Schedule: "blacklisted", Balance: &balanceJSON{Total: 100, Available: blacklistedBalance}},
 	)
 
 	fresh := refreshAccountsCache(getResolved())
 
 	seen := probes.snapshot()
 	for _, cookie := range seen {
-		if strings.Contains(cookie, deadRawKey) {
-			t.Fatalf("密钥失效的账号不该再被后台探测，实际请求: %s", cookie)
+		if strings.Contains(cookie, deadRawKey) || strings.Contains(cookie, blacklistedRawKey) {
+			t.Fatalf("长期死号不该再被后台探测，实际请求: %s", cookie)
 		}
 	}
 	if len(seen) == 0 {
@@ -106,6 +123,13 @@ func TestRefreshAccountsCacheSkipsUnauthorizedAccounts(t *testing.T) {
 	}
 	if dead.Balance == nil || dead.Balance.Available != deadBalance {
 		t.Fatalf("密钥失效账号应沿用现有快照: %+v", dead.Balance)
+	}
+	blacklisted := accountByMask(t, fresh, maskKey(blacklistedRawKey))
+	if blacklisted.Schedule != "blacklisted" {
+		t.Fatalf("黑名单状态被改动: %q, want blacklisted", blacklisted.Schedule)
+	}
+	if blacklisted.Balance == nil || blacklisted.Balance.Available != blacklistedBalance {
+		t.Fatalf("黑名单账号应沿用现有快照: %+v", blacklisted.Balance)
 	}
 }
 

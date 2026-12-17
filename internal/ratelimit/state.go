@@ -17,27 +17,35 @@ type NoopLogger struct{}
 
 func (NoopLogger) Printf(string, ...any) {}
 
-// keyState 保存单个凭据（auth ID）的禁用状态。
+// keyState 保存单个凭据（auth ID）的全局禁用状态。
 //
-// 禁用范围永远是“配置时区里当天剩余时间”。记录的时间点是观察到额度耗尽的时刻。
+// global 记录观察到禁用事实的起始时刻。普通日禁用和未验证邮箱沿用自然日边界；
+// globalUntil 非空时使用服务端给出的明确解除时刻；unauthorized / blacklisted
+// 两类原因则一直有效，直到插件重载。
 
 type keyState struct {
-	mu                 sync.RWMutex
-	global             *time.Time // 全局（不区分模型）禁用时刻，nil 表示没有
-	globalReason       string     // 空串/ReasonUnverified 是当日禁用（午夜恢复）；"unauthorized" 是 401（直到重启）
-	cooldown           *time.Time // 短期全局冷却到期时刻（insufficient_quota），nil 表示没有
-	successCount       int        // 当日成功请求数（午夜重置）
-	magicCubeAvailable int        // available_balance，来自 /openapi/v1/magicubes/balance
-	magicCubeTotal     int        // 余额总额
-	magicCubeFrozen    int        // 冻结金额
-	usagePerDay        int        // currentUsagePerDay，来自 /api/v1/inference/rate-limit
-	checkedIn          bool       // 当日是否已签到（/api/v1/users/login/info）
-	lastCheckIn        time.Time  // 执行签到的时刻
+	mu                  sync.RWMutex
+	global              *time.Time // 全局（不区分模型）禁用时刻，nil 表示没有
+	globalUntil         *time.Time // 明确的解除时刻；nil 时由 reason 决定自然日或长期禁用
+	globalReportedUntil *time.Time // 服务端文案中返回的限制时间，仅用于状态展示
+	globalReason        string     // 空串/ReasonUnverified 是当日禁用；临时限制、401 和黑名单各有独立语义
+	cooldown            *time.Time // 短期全局冷却到期时刻（insufficient_quota），nil 表示没有
+	successCount        int        // 当日成功请求数（午夜重置）
+	magicCubeAvailable  int        // available_balance，来自 /openapi/v1/magicubes/balance
+	magicCubeTotal      int        // 余额总额
+	magicCubeFrozen     int        // 冻结金额
+	usagePerDay         int        // currentUsagePerDay，来自 /api/v1/inference/rate-limit
+	checkedIn           bool       // 当日是否已签到（/api/v1/users/login/info）
+	lastCheckIn         time.Time  // 执行签到的时刻
 }
 
 type streamDetectionState struct {
-	tail      []byte
-	updatedAt time.Time
+	markerTail        []byte
+	responseFailed    bool
+	rateLimitExceeded bool
+	poolLevelQuota    bool
+	rateLimitApplied  bool
+	updatedAt         time.Time
 }
 
 // Store 是所有插件钩子共用的、并发安全的限流状态。
@@ -151,9 +159,9 @@ type Store struct {
 	responsesRateLimitAppliedMu sync.Mutex
 	responsesRateLimitApplied   map[string]time.Time
 
-	// streamDetection 保存每个流请求最近的一段字节，用于识别被网络分块拆开的
-	// response.failed / rate_limit_exceeded。schema 5+ 不再向插件发送 HistoryChunks，
-	// 因此这个滚动尾部必须由插件自己维护。
+	// streamDetection 保存每个流请求当前 SSE 事件的标记状态和跨块重叠尾部，用于识别被网络
+	// 分块拆开的 response.failed / rate_limit_exceeded。schema 5+ 不再向插件发送
+	// HistoryChunks，因此这部分增量状态由插件自己维护。
 	streamDetectionMu        sync.Mutex
 	streamDetections         map[string]streamDetectionState
 	streamDetectionLastPrune time.Time
@@ -280,17 +288,33 @@ func (s *Store) NextProviderKey(provider string, ids []string) string {
 	if len(full) == 0 {
 		full = ids
 	}
-	present := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		present[id] = true
-	}
+	sameOrder := sameStringSlice(full, ids)
 	if s.managedStrategy() == "fill-first" {
+		if sameOrder {
+			return full[0]
+		}
+		present := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			present[id] = true
+		}
 		for _, id := range full {
 			if present[id] {
 				return id
 			}
 		}
 		return ids[0]
+	}
+	if sameOrder {
+		s.managedCursorsMu.Lock()
+		defer s.managedCursorsMu.Unlock()
+		cursor := s.managedCursors[provider]
+		index := int(cursor % uint64(len(full)))
+		s.managedCursors[provider] = uint64(index + 1)
+		return full[index]
+	}
+	present := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		present[id] = true
 	}
 	s.managedCursorsMu.Lock()
 	defer s.managedCursorsMu.Unlock()
@@ -306,39 +330,75 @@ func (s *Store) NextProviderKey(provider string, ids []string) string {
 	return ids[0]
 }
 
+// sameStringSlice 用零分配比较两段字符串切片。调度热路径只在常见情况下需要这个快速判据：
+// 完整配置顺序与当前可用候选完全一致时，直接按游标索引即可，无需构建成员集合。
+func sameStringSlice(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
 // recordObservedOrder 用一份候选组扩展按 provider 的观测顺序快照。首次请求会带上宿主能路由的全
 // 部 key（按宿主顺序）；429 重试带来的则是它的真子集（已试过的那把 key 不在里面）。只有当新组
 // 不小于已记忆的列表时才扩展它，从而保住完整顺序、让兜底扫描可以跳过缺失项。可并发调用，也可在
 // managedCursorsMu 之外调用（它自带一把锁）。
-func (s *Store) recordObservedOrder(provider string, group []Candidate) {
-	if len(group) == 0 {
+func (s *Store) recordObservedOrderIDs(provider string, ids []string) {
+	if len(ids) == 0 {
 		return
 	}
 	key := strings.ToLower(strings.TrimSpace(provider))
 	s.managedOrderMu.Lock()
 	defer s.managedOrderMu.Unlock()
 	cur := s.managedOrder[key]
-	if len(group) < len(cur) {
+	if len(ids) < len(cur) {
 		// 重试用的子集：保留更完整的那份记忆列表，让扫描始终有一个稳定的超集可索引。
 		return
+	}
+	if len(ids) == len(cur) {
+		same := true
+		for index := range ids {
+			if ids[index] != cur[index] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
 	}
 	// 规模相等或更大的候选组：在保持原有顺序的前提下重建，再把新见到的 ID 追加到末尾
 	// （覆盖插件运行期间新增 key 的情况）。
 	seen := make(map[string]bool, len(cur))
-	out := make([]string, 0, len(group))
+	out := make([]string, 0, len(ids))
 	for _, id := range cur {
 		if !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
 	}
-	for _, c := range group {
-		if !seen[c.ID] {
-			seen[c.ID] = true
-			out = append(out, c.ID)
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
 		}
 	}
 	s.managedOrder[key] = out
+}
+
+// recordObservedOrder 保留给 pickManaged 的候选组入口；调度热路径直接传 ID，避免为了记录
+// 观测顺序再复制一遍 Candidate 结构体。
+func (s *Store) recordObservedOrder(provider string, group []Candidate) {
+	ids := make([]string, len(group))
+	for index, candidate := range group {
+		ids[index] = candidate.ID
+	}
+	s.recordObservedOrderIDs(provider, ids)
 }
 
 // observedOrder 返回按 provider 记录的观测顺序快照的副本；还没有记录过时返回 nil。只读，
@@ -659,6 +719,25 @@ func active(at, now time.Time, loc *time.Location) bool {
 	return sameDay(at, now, loc) && !now.Before(at)
 }
 
+// isPersistentGlobalReason 判断原因是否会跨过午夜持续到插件重载。
+func isPersistentGlobalReason(reason string) bool {
+	return reason == ReasonUnauthorized || reason == ReasonBlacklisted
+}
+
+// globalDisableActiveLocked 判断某把 key 的全局禁用是否仍有效。调用方必须持有 ks.mu。
+func globalDisableActiveLocked(ks *keyState, now time.Time, loc *time.Location) bool {
+	if ks == nil || ks.global == nil {
+		return false
+	}
+	if isPersistentGlobalReason(ks.globalReason) {
+		return true
+	}
+	if ks.globalUntil != nil {
+		return now.Before(*ks.globalUntil)
+	}
+	return active(*ks.global, now, loc)
+}
+
 // getKey 返回 authID 对应的 keyState，不会创建它（不存在时返回 nil）。
 func (s *Store) getKey(authID string) *keyState {
 	s.mu.RLock()
@@ -700,8 +779,8 @@ func (s *Store) deleteKey(authID string) {
 	}
 }
 
-// isDisabled 判断 authID 当前是否处于全局禁用状态。已经跨日的旧日禁用记录不再算数，除非原因
-// 是 "unauthorized"；后台清理协程会移除过期的日级记录。
+// isDisabled 判断 authID 当前是否处于全局禁用状态。普通日禁用会跨日失效；临时限制按明确解除
+// 时刻失效；401 与黑名单则持续到插件重载。
 func (s *Store) IsKeyDisabled(authID, model string, now time.Time) bool {
 	return s.isDisabled(authID, model, now)
 }
@@ -713,22 +792,49 @@ func (s *Store) isDisabled(authID, model string, now time.Time) bool {
 
 // GlobalDisableState 返回 authID 当前是否处于全局禁用，以及状态页需要的禁用原因。
 // 空原因表示普通的当日禁用（例如魔粒耗尽），ReasonUnverified 表示当日未验证邮箱，
-// ReasonUnauthorized 表示直到插件重载才恢复的密钥失效。
+// ReasonTemporaryLimit 表示服务端给出的跨日临时限制，ReasonUnauthorized / ReasonBlacklisted
+// 表示直到插件重载才恢复的长期禁用。
 func (s *Store) GlobalDisableState(authID string, now time.Time) (bool, string) {
+	disabled, reason, _ := s.GlobalDisableDetails(authID, now)
+	return disabled, reason
+}
+
+// GlobalDisableDetails 返回 authID 当前是否处于全局禁用、原因以及明确解除时刻。只有
+// ReasonTemporaryLimit 这类有服务端解除时间的禁用会返回非零 until；日禁用与永久禁用返回零值。
+func (s *Store) GlobalDisableDetails(authID string, now time.Time) (bool, string, time.Time) {
 	ks := s.getKey(authID)
 	if ks == nil {
-		return false, ""
+		return false, "", time.Time{}
 	}
 	loc := s.location()
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
 	// 这里故意不检查 insufficient_quota 冷却：Modelscope 的额度在所有 key 和所有 provider
 	// 之间共享，所以冷却是全局的而不是逐 key 的，改由 SchedulerPick 在挑选之前按最长的有效
-	// 冷却统一阻塞一次；阻塞结束后冷却已到期，key 重新可用。日级全局禁用仍然在这里检查。
-	if ks.global != nil && (ks.globalReason == ReasonUnauthorized || active(*ks.global, now, loc)) {
-		return true, ks.globalReason
+	// 冷却统一阻塞一次；阻塞结束后冷却已到期，key 重新可用。全局禁用仍然在这里检查。
+	if globalDisableActiveLocked(ks, now, loc) {
+		if ks.globalUntil != nil {
+			return true, ks.globalReason, *ks.globalUntil
+		}
+		return true, ks.globalReason, time.Time{}
 	}
-	return false, ""
+	return false, "", time.Time{}
+}
+
+// GlobalReportedUntil 返回服务端文案中给出的限制时间。它与 GlobalDisableDetails 的 releaseAt
+// 不同：前者仅用于状态展示，后者才是调度器实际解除禁用的时刻。
+func (s *Store) GlobalReportedUntil(authID string, now time.Time) time.Time {
+	ks := s.getKey(authID)
+	if ks == nil {
+		return time.Time{}
+	}
+	loc := s.location()
+	ks.mu.RLock()
+	defer ks.mu.RUnlock()
+	if !globalDisableActiveLocked(ks, now, loc) || ks.globalReportedUntil == nil {
+		return time.Time{}
+	}
+	return *ks.globalReportedUntil
 }
 
 // recordSeen 登记调度器见过的凭据 ID，以便能报出 key 总数。
@@ -846,7 +952,7 @@ func (s *Store) ModelRemaining(model string, now time.Time) int {
 			continue
 		}
 		ks.mu.RLock()
-		skip := ks.global != nil && active(*ks.global, now, loc)
+		skip := globalDisableActiveLocked(ks, now, loc)
 		if !skip {
 			total += ks.magicCubeAvailable
 		}
@@ -859,8 +965,13 @@ const (
 	// ReasonUnverified 标记 403 + "账号未验证邮箱"造成的禁用。它与魔粒耗尽一样是日禁用
 	// （午夜恢复），只比默认原因多一个展示标签，让状态页能写明具体原因而不是笼统的"已禁用"。
 	ReasonUnverified = "unverified"
+	// ReasonTemporaryLimit 标记 403 + "魔粒限制使用至 ..." 的临时账号限制。解除时刻使用
+	// 文案所示限制日期的次日 00:00，而不是简单地等到下一次午夜。
+	ReasonTemporaryLimit = "temporary_limited"
 	// ReasonUnauthorized 标记 401/403 鉴权失败造成的长期禁用。它不会在午夜恢复。
 	ReasonUnauthorized = "unauthorized"
+	// ReasonBlacklisted 标记账号因可疑活动被永久拉黑。它和 unauthorized 一样持续到插件重载。
+	ReasonBlacklisted = "blacklisted"
 )
 
 // disableGlobal 是当日全局禁用的入口（不带原因标签），魔粒耗尽这类日额度条件走它。
@@ -871,19 +982,21 @@ func (s *Store) disableGlobal(authID, model string, now time.Time) {
 // disableGlobalWithReason 把 authID 标记为当天剩余时间内全局禁用，并保留最早的观察时刻。model
 // 参数只是为了兼容调用点和调试上下文；全局禁用对该凭据的所有请求模型都生效。
 //
-// reason 只影响状态展示：唯一带跨日语义的取值是 "unauthorized"（401，直到插件重启），其余取值
-// （含 ReasonUnverified）都按当日禁用处理，午夜由 PruneAll 清除。同一个自然日内重复命中时保留
-// 最早的时刻与最初的原因，避免后来的失败把禁用时间一路推后。
+// 这里只处理自然日禁用；更长的临时限制和永久黑名单分别走 disableGlobalUntil /
+// disableGlobalPersistent。已经处于更严格禁用状态时不会降级。同一自然日内重复命中保留最早的
+// 时刻与最初的原因，避免后来的失败把禁用时间一路推后。
 func (s *Store) disableGlobalWithReason(authID, model, reason string, now time.Time) {
 	ks := s.getOrCreateKey(authID)
 	loc := s.location()
 	ks.mu.Lock()
-	if ks.global != nil && active(*ks.global, now, loc) {
+	if globalDisableActiveLocked(ks, now, loc) {
 		ks.mu.Unlock()
-		return // 当天已禁用；保留最早的时间
+		return // 已处于更严格或同类禁用；保留最早的时间
 	}
 	t := now
 	ks.global = &t
+	ks.globalUntil = nil
+	ks.globalReportedUntil = nil
 	ks.globalReason = reason
 	ks.mu.Unlock()
 	if reason == "" {
@@ -906,21 +1019,113 @@ func (s *Store) DisableGlobalWithReason(authID, model, reason string, now time.T
 	s.disableGlobalWithReason(authID, model, reason, now)
 }
 
-// disableUnauthorized 把 authID 全局禁用直到插件重启（午夜不恢复），原因是该 api key 返回了
-// 401（密钥无效或已过期）。状态页通过 GlobalReason 显示“密钥失效”。
-func (s *Store) disableUnauthorized(authID string, now time.Time) {
+// DisableGlobalUntilWithReason 把某个账号级禁用广播到共享同一原始 key 的其它 auth ID，并保留
+// 服务端给出的明确解除时刻。较短的新限制不会缩短已有禁用。
+func (s *Store) DisableGlobalUntilWithReason(authID, model, reason string, until, now time.Time) {
+	s.disableGlobalUntil(authID, model, reason, until, time.Time{}, now)
+}
+
+// DisableTemporaryLimit 把服务端临时限制广播到共享同一原始 key 的其它 auth ID，同时保留服务端
+// 文案时间和调度器实际解除时间。
+func (s *Store) DisableTemporaryLimit(authID, model string, window TemporaryLimitWindow, now time.Time) {
+	s.disableGlobalUntil(authID, model, ReasonTemporaryLimit, window.ReleaseUntil, window.ReportedUntil, now)
+}
+
+// DisableGlobalPermanentlyWithReason 把账号级长期禁用广播到共享同一原始 key 的其它 auth ID。
+// 仅接受 unauthorized / blacklisted 这两类长期原因。
+func (s *Store) DisableGlobalPermanentlyWithReason(authID, model, reason string, now time.Time) {
+	if !isPersistentGlobalReason(reason) {
+		return
+	}
+	s.disableGlobalPersistent(authID, model, reason, now)
+}
+
+// disableGlobalUntil 设置一个有明确解除时刻的全局禁用。若已有更长的临时限制或永久禁用，则
+// 不缩短；若已有日禁用较短，则把解除时刻延长到 until。
+func (s *Store) disableGlobalUntil(authID, model, reason string, until, reportedUntil, now time.Time) {
+	loc := s.location()
+	if !until.After(now) {
+		until = nextMidnight(now, loc)
+	}
+	ks := s.getOrCreateKey(authID)
+	ks.mu.Lock()
+	if globalDisableActiveLocked(ks, now, loc) {
+		if isPersistentGlobalReason(ks.globalReason) {
+			ks.mu.Unlock()
+			return
+		}
+		if ks.globalUntil != nil && !until.After(*ks.globalUntil) {
+			if !reportedUntil.IsZero() {
+				r := reportedUntil
+				ks.globalReportedUntil = &r
+			}
+			ks.mu.Unlock()
+			return
+		}
+		u := until
+		ks.globalUntil = &u
+		ks.globalReason = reason
+		if !reportedUntil.IsZero() {
+			r := reportedUntil
+			ks.globalReportedUntil = &r
+		} else {
+			ks.globalReportedUntil = nil
+		}
+		ks.mu.Unlock()
+		s.log.Printf("modelscope-ratelimit: key %s global disable extended until %s (%s, model=%s)", authID, until.Format(time.RFC3339), reason, model)
+		return
+	}
+	t := now
+	u := until
+	ks.global = &t
+	ks.globalUntil = &u
+	ks.globalReason = reason
+	if !reportedUntil.IsZero() {
+		r := reportedUntil
+		ks.globalReportedUntil = &r
+	} else {
+		ks.globalReportedUntil = nil
+	}
+	ks.mu.Unlock()
+	s.log.Printf("modelscope-ratelimit: key %s globally disabled until %s (%s, model=%s)", authID, until.Format(time.RFC3339), reason, model)
+}
+
+// disableGlobalPersistent 设置跨午夜持续到插件重载的全局禁用。黑名单可以覆盖已有的临时限制或
+// 401 原因；已有黑名单不会被较弱的后续原因覆盖。
+func (s *Store) disableGlobalPersistent(authID, model, reason string, now time.Time) {
 	ks := s.getOrCreateKey(authID)
 	loc := s.location()
 	ks.mu.Lock()
-	if ks.global != nil && (ks.globalReason == ReasonUnauthorized || active(*ks.global, now, loc)) {
+	if globalDisableActiveLocked(ks, now, loc) {
+		if ks.globalReason == ReasonBlacklisted || (isPersistentGlobalReason(ks.globalReason) && ks.globalReason == reason) {
+			ks.mu.Unlock()
+			return
+		}
+		ks.globalReason = reason
+		ks.globalUntil = nil
+		ks.globalReportedUntil = nil
 		ks.mu.Unlock()
-		return // 已经禁用；保留最早的时间
+		s.log.Printf("modelscope-ratelimit: key %s global disable upgraded to %s (model=%s)", authID, reason, model)
+		return
 	}
 	t := now
 	ks.global = &t
-	ks.globalReason = ReasonUnauthorized
+	ks.globalUntil = nil
+	ks.globalReportedUntil = nil
+	ks.globalReason = reason
 	ks.mu.Unlock()
-	s.log.Printf("modelscope-ratelimit: key %s disabled (unauthorized: secret may be invalid)", authID)
+	s.log.Printf("modelscope-ratelimit: key %s globally disabled until reload (%s, model=%s)", authID, reason, model)
+}
+
+// disableUnauthorized 把 authID 全局禁用直到插件重启（午夜不恢复），原因是该 api key 返回了
+// 401（密钥无效或已过期）。状态页通过 GlobalReason 显示“密钥失效”。
+func (s *Store) disableUnauthorized(authID string, now time.Time) {
+	s.disableGlobalPersistent(authID, "", ReasonUnauthorized, now)
+}
+
+// disableBlacklisted 把账号禁用直到插件重载。服务端黑名单不会因日期变化自动解除。
+func (s *Store) disableBlacklisted(authID, model string, now time.Time) {
+	s.disableGlobalPersistent(authID, model, ReasonBlacklisted, now)
 }
 
 // maxInsufficientQuotaCooldown 是单次 insufficient_quota 冷却时长的上限（秒）。指数退避每轮翻
@@ -1176,8 +1381,10 @@ func (s *Store) cooldownWaitDuration(now time.Time) time.Duration {
 
 // DisableStatus 是单个 key 禁用状态的快照，用于诊断展示。
 type DisableStatus struct {
-	AuthID string     `json:"auth_id"`
-	Global *time.Time `json:"global_disabled_at,omitempty"`
+	AuthID        string     `json:"auth_id"`
+	Global        *time.Time `json:"global_disabled_at,omitempty"`
+	Until         *time.Time `json:"global_disabled_until,omitempty"`
+	ReportedUntil *time.Time `json:"server_reported_until,omitempty"`
 }
 
 // Status 返回所有存在有效禁用的 key 的快照。
@@ -1199,12 +1406,18 @@ func (s *Store) Status() []DisableStatus {
 		}
 		ks.mu.RLock()
 		st := DisableStatus{AuthID: id}
-		// 401（unauthorized）的全局禁用会跨过午夜继续生效（globalReason == "unauthorized"）；
-		// 日额度禁用只在其所属的自然日内有效。这里的判定与 isDisabled、Snapshot 保持一致，
-		// 因此 Status() 不会和调度器的视角出现分歧。
-		if ks.global != nil && (ks.globalReason == "unauthorized" || active(*ks.global, now, loc)) {
+		// 这里的判定与 isDisabled、Snapshot 保持一致，因此 Status() 不会和调度器的视角出现分歧。
+		if globalDisableActiveLocked(ks, now, loc) {
 			t := *ks.global
 			st.Global = &t
+			if ks.globalUntil != nil {
+				until := *ks.globalUntil
+				st.Until = &until
+			}
+			if ks.globalReportedUntil != nil {
+				reportedUntil := *ks.globalReportedUntil
+				st.ReportedUntil = &reportedUntil
+			}
 		}
 		ks.mu.RUnlock()
 		if st.Global != nil {
@@ -1252,8 +1465,10 @@ func (s *Store) PruneAll(now time.Time) {
 		if ks.cooldown != nil && !now.Before(*ks.cooldown) {
 			ks.cooldown = nil
 		}
-		if ks.global != nil && ks.globalReason != "unauthorized" && !active(*ks.global, now, loc) {
+		if ks.global != nil && !globalDisableActiveLocked(ks, now, loc) {
 			ks.global = nil
+			ks.globalUntil = nil
+			ks.globalReportedUntil = nil
 			ks.globalReason = ""
 		}
 		empty := ks.global == nil && ks.cooldown == nil
@@ -1311,23 +1526,25 @@ func (s *Store) PruneAll(now time.Time) {
 
 // KeyView 是单把凭据状态的可渲染快照。
 type KeyView struct {
-	AuthID             string
-	GlobalDisabled     bool
-	GlobalSince        time.Time
-	GlobalReason       string
-	Cooldown           bool
-	CooldownUntil      time.Time
-	SuccessCount       int
-	MagicCubeAvailable int
-	MagicCubeTotal     int
-	MagicCubeFrozen    int
-	UsagePerDay        int
-	CheckedIn          bool
-	LastCheckIn        time.Time
+	AuthID              string
+	GlobalDisabled      bool
+	GlobalSince         time.Time
+	GlobalUntil         time.Time
+	GlobalReportedUntil time.Time
+	GlobalReason        string
+	Cooldown            bool
+	CooldownUntil       time.Time
+	SuccessCount        int
+	MagicCubeAvailable  int
+	MagicCubeTotal      int
+	MagicCubeFrozen     int
+	UsagePerDay         int
+	CheckedIn           bool
+	LastCheckIn         time.Time
 }
 
-// Snapshot 返回 now 时刻所有已观察凭据状态的可渲染视图。已经跨日的禁用（除 unauthorized 外）不
-// 计入。
+// Snapshot 返回 now 时刻所有已观察凭据状态的可渲染视图。普通日禁用跨日失效，临时限制按明确
+// 解除时刻失效，unauthorized / blacklisted 持续到插件重载。
 func (s *Store) Snapshot(now time.Time) map[string]KeyView {
 	loc := s.location()
 	s.mu.RLock()
@@ -1349,9 +1566,15 @@ func (s *Store) Snapshot(now time.Time) map[string]KeyView {
 			kv.Cooldown = true
 			kv.CooldownUntil = *ks.cooldown
 		}
-		if ks.global != nil && (ks.globalReason == "unauthorized" || active(*ks.global, now, loc)) {
+		if globalDisableActiveLocked(ks, now, loc) {
 			kv.GlobalDisabled = true
 			kv.GlobalSince = *ks.global
+			if ks.globalUntil != nil {
+				kv.GlobalUntil = *ks.globalUntil
+			}
+			if ks.globalReportedUntil != nil {
+				kv.GlobalReportedUntil = *ks.globalReportedUntil
+			}
 			kv.GlobalReason = ks.globalReason
 		}
 		kv.SuccessCount = ks.successCount

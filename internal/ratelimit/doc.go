@@ -11,8 +11,8 @@
 // wire_frame_test.go 用真实的 json.Marshal → json.Unmarshal 往返守着这条约定。
 //
 // 插件与宿主协商到 schema 6：payload chunk 不再重复携带请求体，也不保证提供
-// HistoryChunks。流式限流判据因此优先按 RequestID 在插件内维护滚动尾部；只有旧宿主
-// 没有 RequestID 时才回退到 HistoryChunks。
+// HistoryChunks。流式限流判据因此优先按 RequestID 保存当前 SSE 事件的标记状态和最大
+// 标记长度的跨块重叠尾部；只有旧宿主没有 RequestID 时才回退到 HistoryChunks。
 //
 // 业务规则：
 //
@@ -20,6 +20,10 @@
 //   - 403 + "账号未完成邮箱验证"（文案里带 email verification / verified accounts）：验证之前魔粒
 //     确实不可用，所以与魔粒耗尽同路，这把 key 当天全局禁用、状态页写明"未验证邮箱"；在本请求内
 //     继续换下一把 key，因为池里别的账号能正常服务。
+//   - 403 + "魔粒限制使用至 YYYY-MM-DD HH:MM"：按服务端给出的限制日期锁到次日 00:00。例如限制
+//     使用至 2026-12-18 04:01，则 12-17、12-18 全天都禁用，2026-12-19 00:00 才恢复调度。
+//   - 403 + "account has been blacklisted due to suspicious activities"：账号被永久拉黑，插件
+//     在自身生命周期内一直禁用该账号，跨午夜不恢复；只有插件重载/reconfigure 后才重新探测。
 //   - 429 + insufficient_quota（整家共享的额度耗尽）：skip_provider_on_429 开启
 //     时整个 provider 进 latch 的 skip 集，下一次挑选直接落到下一个 provider 或
 //     非托管兜底；关闭时按 insufficient_quota_cooldown 给该 key 设指数退避（基准

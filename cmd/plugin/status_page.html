@@ -1008,7 +1008,7 @@
       "
     >
       Modelscope 限流管理后台插件 v<span id="plugin-version">加载中</span> ·
-      构建于 2026-11-26 22:52:36 CST · Responses 接口：<span
+      构建于 2026-12-17 21:20:21 CST · Responses 接口：<span
         id="responses-status"
         >加载中</span
       >
@@ -1019,9 +1019,12 @@
         normal: ["b-ok", "正常调度"],
         exhausted: ["b-glob", "魔粒耗尽禁用"],
         unverified: ["b-frozen", "未验证邮箱"],
+        temporary_limited: ["b-glob", "临时限制"],
+        blacklisted: ["b-glob", "永久黑名单"],
         unauthorized: ["b-frozen", "密钥失效"],
         error: ["b-frozen", "请求失败"],
       };
+      var SCHED_ORDER = ["unauthorized", "unverified", "temporary_limited", "blacklisted", "exhausted", "normal"];
       var TIER_LABEL = { lite: "轻量", standard: "主流", ultra: "旗舰" };
       var RULE_LABEL = {
         daily_active: "注册并登录",
@@ -1154,6 +1157,12 @@
         var unverifiedCount = ACCOUNTS.filter(function (a) {
           return a.schedule === "unverified";
         }).length;
+        var temporaryLimitedCount = ACCOUNTS.filter(function (a) {
+          return a.schedule === "temporary_limited";
+        }).length;
+        var blacklistedCount = ACCOUNTS.filter(function (a) {
+          return a.schedule === "blacklisted";
+        }).length;
         var nextDate = new Date();
         nextDate.setDate(nextDate.getDate() + 1);
         nextDate.setHours(0, 0, 0, 0);
@@ -1179,6 +1188,10 @@
           e +
           "</b> · 未验证邮箱 <b>" +
           unverifiedCount +
+          "</b> · 临时限制 <b>" +
+          temporaryLimitedCount +
+          "</b> · 永久黑名单 <b>" +
+          blacklistedCount +
           "</b> · 密钥失效 <b>" +
           u +
           "</b> · 下次签到 <b>" +
@@ -1356,6 +1369,12 @@
           }
           count++;
           var sched = SCHED[a.schedule] || SCHED.error;
+          var schedLabel = sched[1];
+          if (a.schedule === "temporary_limited" && a.scheduleReportedUntil) {
+            schedLabel = a.scheduleReportedUntil + " 解除";
+          }
+          var schedRank = SCHED_ORDER.indexOf(a.schedule);
+          if (schedRank < 0) schedRank = SCHED_ORDER.length;
           var acctHtml =
             '<div class="acct-cell" title="' +
             (a.name || "") +
@@ -1398,7 +1417,7 @@
             consumed +
             " 魔粒</span>";
           var sHtml =
-            '<span class="badge ' + sched[0] + '">' + sched[1] + "</span>";
+            '<span class="badge ' + sched[0] + '">' + schedLabel + "</span>";
           if (a.error) sHtml += '<span class="when">' + a.error + "</span>";
           html +=
             '<tr onclick="toggleExpand(' +
@@ -1432,9 +1451,7 @@
             (a.usagePerDay || 0) +
             "</td>" +
             '<td data-sort="' +
-            ["normal", "exhausted", "unverified", "unauthorized", "error"].indexOf(
-              a.schedule,
-            ) +
+            schedRank +
             '">' +
             sHtml +
             "</td>" +

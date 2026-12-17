@@ -107,12 +107,12 @@ func (s *Store) SchedulerPick(req SchedulerPickRequest) (SchedulerPickResponse, 
 
 	// 把候选分成托管（在管辖范围内）与非托管两组。可用的托管候选按其在 cfg.Providers
 	// 里的位置分组，这样插件就能优先选择排在前面的 provider。
-	availableByProvider := make(map[int][]Candidate)
-	nonManaged := make([]Candidate, 0, len(req.Candidates))
+	availableByProvider := make(map[int][]int, len(cfg.Providers))
+	var nonManaged []Candidate
 	managed := 0
 	availableCount := 0
 	seenIDs := make([]string, 0, len(req.Candidates))
-	for _, c := range req.Candidates {
+	for candidateIndex, c := range req.Candidates {
 		if pinnedIdx >= 0 && cfg.ProviderIndex(c.Provider) != pinnedIdx {
 			// 这次嵌套调用是留给被钉定的那个 provider 的；其他托管和非托管 provider 会
 			// 在执行器循环里拿到各自的那一步。
@@ -133,7 +133,7 @@ func (s *Store) SchedulerPick(req SchedulerPickRequest) (SchedulerPickResponse, 
 			continue
 		}
 		idx := cfg.ProviderIndex(c.Provider)
-		availableByProvider[idx] = append(availableByProvider[idx], c)
+		availableByProvider[idx] = append(availableByProvider[idx], candidateIndex)
 		availableCount++
 	}
 	s.recordSeen(seenIDs)
@@ -198,20 +198,18 @@ func (s *Store) SchedulerPick(req SchedulerPickRequest) (SchedulerPickResponse, 
 	start := s.managedProviderStart(len(cfg.Providers))
 	for step := 0; step < len(cfg.Providers); step++ {
 		i := (start + step) % len(cfg.Providers)
-		if candidates, ok := availableByProvider[i]; ok && len(candidates) > 0 {
-			ids := make([]string, 0, len(candidates))
-			byID := make(map[string]Candidate, len(candidates))
-			for _, candidate := range candidates {
-				ids = append(ids, candidate.ID)
-				byID[candidate.ID] = candidate
+		if candidateIndexes, ok := availableByProvider[i]; ok && len(candidateIndexes) > 0 {
+			ids := make([]string, 0, len(candidateIndexes))
+			for _, candidateIndex := range candidateIndexes {
+				ids = append(ids, req.Candidates[candidateIndex].ID)
 			}
-			s.recordObservedOrder(cfg.Providers[i], candidates)
+			s.recordObservedOrderIDs(cfg.Providers[i], ids)
 			authID := s.NextProviderKey(cfg.Providers[i], ids)
-			if selected, ok := byID[authID]; ok {
+			if selected, ok := candidateByIndexID(req.Candidates, candidateIndexes, authID); ok {
 				picked = selected
 				break
 			}
-			picked = candidates[0]
+			picked = req.Candidates[candidateIndexes[0]]
 			break
 		}
 	}
@@ -224,6 +222,16 @@ func (s *Store) SchedulerPick(req SchedulerPickRequest) (SchedulerPickResponse, 
 	}
 
 	return SchedulerPickResponse{AuthID: picked.ID, Handled: true}, nil
+}
+
+func candidateByIndexID(candidates []Candidate, candidateIndexes []int, authID string) (Candidate, bool) {
+	for _, candidateIndex := range candidateIndexes {
+		candidate := candidates[candidateIndex]
+		if candidate.ID == authID {
+			return candidate, true
+		}
+	}
+	return Candidate{}, false
 }
 
 // pickByStrategy 按给定策略从非空切片里挑一个非托管候选："fill-first" 永远返回第一

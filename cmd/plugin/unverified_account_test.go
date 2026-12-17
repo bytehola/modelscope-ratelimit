@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	modelscope "modelscope-ratelimit/internal/ratelimit"
 )
 
@@ -23,12 +23,13 @@ func setTestResolvedSharedRawKey() {
 	sharedKey := "key-shared"
 	resolvedMu.Lock()
 	resolvedCache = resolvedEntry{
-		masked:       map[string]string{"a1": maskKey(sharedKey), "b1": maskKey(sharedKey)},
-		raw:          map[string]string{"a1": sharedKey, "b1": sharedKey},
-		rawToAuthIDs: map[string][]string{sharedKey: {"a1", "b1"}},
-		baseURL:      map[string]string{"a1": "https://alpha.example/v1", "b1": "https://beta.example/v1"},
-		routeToName:  routes,
-		nameToRoute:  withRouteIndex(routes),
+		masked:         map[string]string{"a1": maskKey(sharedKey), "b1": maskKey(sharedKey)},
+		raw:            map[string]string{"a1": sharedKey, "b1": sharedKey},
+		rawToAuthIDs:   map[string][]string{sharedKey: {"a1", "b1"}},
+		baseURL:        map[string]string{"a1": "https://alpha.example/v1", "b1": "https://beta.example/v1"},
+		dedupedAuthIDs: []string{"a1", "b1"},
+		routeToName:    routes,
+		nameToRoute:    withRouteIndex(routes),
 		providerOrder: map[string][]string{
 			"alpha": {"a1"},
 			"beta":  {"b1"},

@@ -190,6 +190,72 @@ func TestOnStreamChunkResponsesRateLimitAcrossChunksWithoutHistory(t *testing.T)
 	}
 }
 
+// SSE 事件边界必须切断标记判定。前一个 response.failed 事件与后一个事件中的普通
+// rate_limit_exceeded 字样不能拼成一次限流失败。
+func TestOnStreamChunkDoesNotCombineMarkersAcrossEvents(t *testing.T) {
+	now := time.Date(2026, 8, 26, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	s, _ := newTestStore(now)
+	cfg := cfgWith("modelscope")
+	cfg.InsufficientQuotaCooldown = 0.1
+	s.Reconfigure(cfg)
+
+	const requestID = "separate-events"
+	s.OnStreamChunk(StreamChunkInterceptRequest{
+		RequestID:      requestID,
+		ChunkIndex:     0,
+		Model:          "Qwen-72B",
+		RequestedModel: "Qwen-72B",
+		Body:           []byte(`data: {"type":"response.failed","error":{"code":"InvalidParameter"}}`),
+		Metadata:       map[string]any{"auth_id": "auth-1"},
+	})
+	s.OnStreamChunk(StreamChunkInterceptRequest{
+		RequestID:      requestID,
+		ChunkIndex:     1,
+		Model:          "Qwen-72B",
+		RequestedModel: "Qwen-72B",
+		Body:           []byte("\n\ndata: {\"type\":\"response.created\",\"note\":\"rate_limit_exceeded\"}\n\n"),
+		Metadata:       map[string]any{"auth_id": "auth-1"},
+	})
+
+	if got := s.RateLimitCount(); got != 0 {
+		t.Fatalf("RateLimitCount = %d, want 0; markers from separate SSE events were combined", got)
+	}
+}
+
+func TestOnStreamChunkDoesNotCombineMarkersAcrossSplitCRLFEventBoundary(t *testing.T) {
+	now := time.Date(2026, 8, 26, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	s, _ := newTestStore(now)
+	cfg := cfgWith("modelscope")
+	cfg.InsufficientQuotaCooldown = 0.1
+	s.Reconfigure(cfg)
+
+	const requestID = "split-crlf-boundary"
+	s.OnStreamChunk(StreamChunkInterceptRequest{
+		RequestID:      requestID,
+		ChunkIndex:     0,
+		Model:          "Qwen-72B",
+		RequestedModel: "Qwen-72B",
+		Body: []byte(
+			`data: {"type":"response.failed","error":{"code":"InvalidParameter"}}` + "\r\n\r",
+		),
+		Metadata: map[string]any{"auth_id": "auth-1"},
+	})
+	s.OnStreamChunk(StreamChunkInterceptRequest{
+		RequestID:      requestID,
+		ChunkIndex:     1,
+		Model:          "Qwen-72B",
+		RequestedModel: "Qwen-72B",
+		Body: []byte(
+			"\n" + `data: {"type":"response.created","note":"rate_limit_exceeded"}` + "\r\n\r\n",
+		),
+		Metadata: map[string]any{"auth_id": "auth-1"},
+	})
+
+	if got := s.RateLimitCount(); got != 0 {
+		t.Fatalf("RateLimitCount = %d, want 0; split CRLF boundary did not isolate events", got)
+	}
+}
+
 func TestOnStreamChunkTerminalStateWaitsForBoundaryAfterMarker(t *testing.T) {
 	now := time.Date(2026, 8, 26, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
 	s, _ := newTestStore(now)
