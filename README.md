@@ -19,12 +19,13 @@
 
 ## 快速开始
 
-依赖：Go ≥ 1.26.10、CGO + C 编译器、CLIProxyAPI v8.1.29+；跨平台交叉编译需 [zig](https://ziglang.org/) 0.13+。
+依赖：Go ≥ 1.26.10、CGO + C 编译器、CLIProxyAPI v8.1.29+；Linux/Windows 交叉编译需 [zig](https://ziglang.org/) 0.13+，macOS 交叉编译需 Xcode Command Line Tools 与 macOS SDK。
 
 ```bash
 git clone https://github.com/bytehola/modelscope-ratelimit.git
 cd modelscope-ratelimit
-bash build.sh            # 原生动态库
+bash build.sh             # 原生动态库
+bash build.sh linux-amd64 # 交叉编译 Linux/amd64 .so
 bash build.sh windows    # 交叉编译 Windows/amd64 .dll
 bash build.sh all        # 原生 + Windows
 bash build.sh test       # 核心单测（含 -race）
