@@ -6,7 +6,7 @@
       "name": "Modelscope Rate Limit",
       "description": "CLIProxyAPI 的 Modelscope 限流插件：限额账号智能禁用、分组凭据智能调度、指数退避避流重试、魔粒余额监控与状态页。",
       "author": "bytehola",
-      "version": "2.4.19",
+      "version": "2.4.20",
       "repository": "https://github.com/bytehola/modelscope-ratelimit",
       "homepage": "https://github.com/bytehola/modelscope-ratelimit",
       "license": "MIT",
@@ -17,37 +17,37 @@
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.19/modelscope-ratelimit-linux-amd64.zip",
-            "sha256": "370839741fa640e21d40e859115050f237b32f593b6875d9e528eacba73324c8",
-            "size": 6252957
+            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.20/modelscope-ratelimit-linux-amd64.zip",
+            "sha256": "1a2108cc6c44af880bec7fb29ee3ed73cfecf9ac54d551a68c4b5bdf0ea24f9a",
+            "size": 6253040
           },
           {
             "goos": "linux",
             "goarch": "arm64",
-            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.19/modelscope-ratelimit-linux-arm64.zip",
-            "sha256": "dc7386ea2adeddf9220187665e285f800ea073fc8d78768c2582fa6dcf153846",
-            "size": 5717235
+            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.20/modelscope-ratelimit-linux-arm64.zip",
+            "sha256": "f640ac005138ec6499ed985386e319b16b3bbea48a44999dbb8338902ad250f4",
+            "size": 5719403
           },
           {
             "goos": "windows",
             "goarch": "amd64",
-            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.19/modelscope-ratelimit-windows-amd64.zip",
-            "sha256": "66b072f5c5adf27ed83d2f789f07604ca39fd8ca0ca9828bf58000febf2c90ad",
-            "size": 6127465
+            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.20/modelscope-ratelimit-windows-amd64.zip",
+            "sha256": "b47c7de3ef3604f0418a5301f0521a46c6ea1046d4b70262d423e775202a25ed",
+            "size": 6128550
           },
           {
             "goos": "darwin",
             "goarch": "amd64",
-            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.19/modelscope-ratelimit-darwin-amd64.zip",
-            "sha256": "0a14998c61c123b53d42fad5dd13434b87c59a5e722626fe2f93f9c0ed9787c6",
-            "size": 3541522
+            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.20/modelscope-ratelimit-darwin-amd64.zip",
+            "sha256": "cbac0b554225a293473a5a2e961025f3a3ac9b999297f88d7194813dcf92cc97",
+            "size": 3542512
           },
           {
             "goos": "darwin",
             "goarch": "arm64",
-            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.19/modelscope-ratelimit-darwin-arm64.zip",
-            "sha256": "2c5716bbb70fc17a22ad4f690d753a6aeec6abc73f0ff8b46394baaf0ae346ce",
-            "size": 3273303
+            "url": "https://github.com/bytehola/modelscope-ratelimit/releases/download/v2.4.20/modelscope-ratelimit-darwin-arm64.zip",
+            "sha256": "b850086b6e16af6caf6aecd3652c604c445115e8d3dda4f0c0be8b9de4c8671d",
+            "size": 3273753
           }
         ]
       }
