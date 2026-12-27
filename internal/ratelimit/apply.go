@@ -15,6 +15,7 @@ import (
 //   - 403 + 临时限制文案 => 禁用至文案所示日期次日 00:00。
 //   - 403 + 永久黑名单 => 禁用直到插件重载。
 //   - 403 + "未验证邮箱" => 当日全局禁用（账号没完成邮箱验证，魔粒不可用）。
+//   - 403 + "当前绑定的邮箱存在风险" => 当日全局禁用（账号需要更换并验证新邮箱）。
 func (s *Store) ApplyRateLimit(authID, model string, headers map[string][]string, statusCode int, body string, now time.Time) {
 	if authID == "" {
 		// 没有 auth id 就无法把禁用归因到具体凭据；用量钩子（一定带 AuthID）会补上。
@@ -48,6 +49,13 @@ func (s *Store) ApplyRateLimit(authID, model string, headers map[string][]string
 	if IsUnverifiedAccount(statusCode, body) {
 		s.recordSeen([]string{authID})
 		s.disableGlobalWithReason(authID, model, ReasonUnverified, now)
+		return
+	}
+	// 403 + 绑定邮箱风险同样是账号级条件：服务端要求更换并验证新邮箱，换 key 或换模型都无法恢复。
+	// 与未验证邮箱一样按当日禁用处理，避免账号修好后永久停留在插件状态里。
+	if IsRiskyEmail(statusCode, body) {
+		s.recordSeen([]string{authID})
+		s.disableGlobalWithReason(authID, model, ReasonRiskyEmail, now)
 		return
 	}
 }
@@ -390,6 +398,30 @@ func IsUnverifiedAccount(statusCode int, body string) bool {
 	}
 	lower := strings.ToLower(body)
 	for _, marker := range unverifiedAccountMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// riskyEmailMarkers 是上游"当前绑定邮箱存在风险"的中英文 403 文案特征。服务端要求更换并验证
+// 新邮箱，在账号侧修复之前该账号无法使用魔粒；判据不依赖 request_id，也不把普通 403 当成邮箱问题。
+var riskyEmailMarkers = []string{
+	"当前绑定的邮箱存在风险",
+	"更换并验证新邮箱",
+	"email address linked to your account was flagged as a security risk",
+	"verify the new address",
+}
+
+// IsRiskyEmail 判断一次失败是不是 403 + 绑定邮箱风险。它与未验证邮箱同属账号级、可修复的
+// 邮件配置问题，因此由调度器按当日禁用处理；用户完成邮箱更换和验证后，下一次跨日探测会恢复。
+func IsRiskyEmail(statusCode int, body string) bool {
+	if statusCode != 403 || body == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, marker := range riskyEmailMarkers {
 		if strings.Contains(lower, marker) {
 			return true
 		}

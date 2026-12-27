@@ -1008,7 +1008,7 @@
       "
     >
       Modelscope 限流管理后台插件 v<span id="plugin-version">加载中</span> ·
-      构建于 2026-12-17 21:20:21 CST · Responses 接口：<span
+      构建于 2026-12-27 12:52:38 CST · Responses 接口：<span
         id="responses-status"
         >加载中</span
       >
@@ -1019,12 +1019,13 @@
         normal: ["b-ok", "正常调度"],
         exhausted: ["b-glob", "魔粒耗尽禁用"],
         unverified: ["b-frozen", "未验证邮箱"],
+        risky_email: ["b-frozen", "邮箱风险"],
         temporary_limited: ["b-glob", "临时限制"],
         blacklisted: ["b-glob", "永久黑名单"],
         unauthorized: ["b-frozen", "密钥失效"],
         error: ["b-frozen", "请求失败"],
       };
-      var SCHED_ORDER = ["unauthorized", "unverified", "temporary_limited", "blacklisted", "exhausted", "normal"];
+      var SCHED_ORDER = ["unauthorized", "unverified", "risky_email", "temporary_limited", "blacklisted", "exhausted", "normal"];
       var TIER_LABEL = { lite: "轻量", standard: "主流", ultra: "旗舰" };
       var RULE_LABEL = {
         daily_active: "注册并登录",
@@ -1157,6 +1158,9 @@
         var unverifiedCount = ACCOUNTS.filter(function (a) {
           return a.schedule === "unverified";
         }).length;
+        var riskyEmailCount = ACCOUNTS.filter(function (a) {
+          return a.schedule === "risky_email";
+        }).length;
         var temporaryLimitedCount = ACCOUNTS.filter(function (a) {
           return a.schedule === "temporary_limited";
         }).length;
@@ -1188,6 +1192,8 @@
           e +
           "</b> · 未验证邮箱 <b>" +
           unverifiedCount +
+          "</b> · 邮箱风险 <b>" +
+          riskyEmailCount +
           "</b> · 临时限制 <b>" +
           temporaryLimitedCount +
           "</b> · 永久黑名单 <b>" +

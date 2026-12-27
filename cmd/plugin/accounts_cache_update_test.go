@@ -25,6 +25,7 @@ func TestAccountScheduleReconciliation(t *testing.T) {
 	store.SetLocation(loc)
 	store.Reconfigure(&modelscope.Config{Providers: []string{"modelscope"}, Timezone: "Asia/Shanghai"})
 	store.ApplyRateLimit("auth-unverified", "model", nil, 403, unverifiedAccountBody, now)
+	store.ApplyRateLimit("auth-risky-email", "model", nil, 403, riskyEmailAccountBody, now)
 	store.ApplyRateLimit("auth-exhausted", "model", nil, 429, `{"error":{"message":"insufficient balance"}}`, now)
 
 	cases := []struct {
@@ -41,9 +42,12 @@ func TestAccountScheduleReconciliation(t *testing.T) {
 		{"密钥失效不被余额结果改写", "auth-normal", "unauthorized", 12, true, "unauthorized"},
 		{"核心未验证状态压过正余额", "auth-unverified", "unverified", 500, true, "unverified"},
 		{"核心未验证状态压过零余额", "auth-unverified", "unverified", 0, true, "unverified"},
+		{"核心邮箱风险状态压过正余额", "auth-risky-email", "risky_email", 500, true, "risky_email"},
+		{"核心邮箱风险状态压过零余额", "auth-risky-email", "risky_email", 0, true, "risky_email"},
 		{"核心日禁用压过余额恢复", "auth-exhausted", "normal", 500, true, "exhausted"},
 		{"余额失败保留已确认 exhausted", "auth-normal", "exhausted", 0, false, "exhausted"},
 		{"余额失败清除已过期的 unverified", "auth-normal", "unverified", 0, false, "normal"},
+		{"余额失败清除已过期的 risky_email", "auth-normal", "risky_email", 0, false, "normal"},
 		{"余额失败清除已过期的 temporary_limited", "auth-normal", "temporary_limited", 0, false, "normal"},
 	}
 	for _, c := range cases {
@@ -63,6 +67,9 @@ func TestAccountScheduleReconciliation(t *testing.T) {
 	nextDay := now.Add(24 * time.Hour)
 	if got := scheduleAfterBalance("auth-unverified", "unverified", 500, nextDay); got != "normal" {
 		t.Fatalf("次日未验证状态 = %q, want normal", got)
+	}
+	if got := scheduleAfterBalance("auth-risky-email", "risky_email", 500, nextDay); got != "normal" {
+		t.Fatalf("次日邮箱风险状态 = %q, want normal", got)
 	}
 	if disabled, _ := store.GlobalDisableState("auth-unverified", nextDay); disabled {
 		t.Fatal("固定时钟测试夹具的次日核心状态应已过期")

@@ -104,7 +104,7 @@ import (
 // 出现在宿主自己的日志文件里。
 var store = modelscope.NewStore(stderrLogger{})
 
-const pluginVersion = "2.4.19"
+const pluginVersion = "2.4.20"
 
 var pluginHost *C.cliproxy_host_api
 
@@ -507,7 +507,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 //   - 把禁用广播给跨 provider 共享同一原始 api key 的其它 auth ID。同一个 Modelscope 账号挂在
 //     第二个托管 provider 名下时，服务端会照原样再拒一次，不能逐 provider 白撞同一个账号。
 //
-// 魔粒耗尽、未验证邮箱按自然日恢复；临时限制使用文案给出的跨日解除时刻；黑名单持续到插件重载。
+// 魔粒耗尽、未验证邮箱、邮箱风险按自然日恢复；临时限制使用文案给出的跨日解除时刻；黑名单持续到插件重载。
 func applyAccountLevelDisable(rec modelscope.UsageRecord) {
 	if !rec.Failed || rec.Failure == nil {
 		return
@@ -536,6 +536,9 @@ func applyAccountLevelDisable(rec modelscope.UsageRecord) {
 	case modelscope.IsUnverifiedAccount(rec.Failure.StatusCode, rec.Failure.Body):
 		reason = modelscope.ReasonUnverified
 		markAccountView = markAccountUnverified
+	case modelscope.IsRiskyEmail(rec.Failure.StatusCode, rec.Failure.Body):
+		reason = modelscope.ReasonRiskyEmail
+		markAccountView = markAccountRiskyEmail
 	default:
 		return
 	}
@@ -2513,7 +2516,7 @@ func providerHasUsableCredential(provider string, resolved resolvedEntry) bool {
 // 跳下一家（skip_provider_on_429 开启时才摘进跨请求的 skip 集）。纯粹的 429 与其余 5xx 仍是
 // 逐 key 轮换。
 //
-// 403 账号级限制（未验证邮箱、临时限制、永久黑名单）同样可重试：池里别的账号可能正常服务，
+// 403 账号级限制（未验证邮箱、邮箱风险、临时限制、永久黑名单）同样可重试：池里别的账号可能正常服务，
 // 所以本家换下一把 key、本家耗尽再换下一家；命中时该凭据已经被核心状态机禁用。这里必须看 body，
 // 不能把 403 一律当可重试。
 func retryableResponsesFailure(statusCode int, body string) bool {
@@ -2522,7 +2525,8 @@ func retryableResponsesFailure(statusCode int, body string) bool {
 		statusCode >= http.StatusInternalServerError ||
 		modelscope.IsTemporaryLimit(statusCode, body) ||
 		modelscope.IsBlacklisted(statusCode, body) ||
-		modelscope.IsUnverifiedAccount(statusCode, body)
+		modelscope.IsUnverifiedAccount(statusCode, body) ||
+		modelscope.IsRiskyEmail(statusCode, body)
 }
 
 // responsesKeyRateLimitBailAfter 是同一次请求内，同一个 provider 连续返回 key 级 Responses
@@ -2785,7 +2789,7 @@ func executeResponsesPassthroughStream(req executorRequestWithCallback) (plugina
 			if hostStream.StatusCode != http.StatusOK {
 				logInfoRequest(req.HostCallbackID, "responses chat fallback stream provider=%s model=%s -> HTTP %d", step.provider, routeModel, hostStream.StatusCode)
 				// 这条路径拿不到响应体（HostModelStreamResponse 没有 body 字段），只能按状态码判定。
-				// 未验证邮箱的禁用由宿主这条嵌套调用的用量记录兜住，本请求内不据此重试。
+				// 未验证邮箱与邮箱风险的禁用由宿主这条嵌套调用的用量记录兜住，本请求内不据此重试。
 				if retryableResponsesFailure(hostStream.StatusCode, "") {
 					hostModelStreamClose(hostStream.StreamID)
 					continue

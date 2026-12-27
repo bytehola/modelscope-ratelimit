@@ -19,7 +19,7 @@ func (NoopLogger) Printf(string, ...any) {}
 
 // keyState 保存单个凭据（auth ID）的全局禁用状态。
 //
-// global 记录观察到禁用事实的起始时刻。普通日禁用和未验证邮箱沿用自然日边界；
+// global 记录观察到禁用事实的起始时刻。普通日禁用、未验证邮箱和邮箱风险沿用自然日边界；
 // globalUntil 非空时使用服务端给出的明确解除时刻；unauthorized / blacklisted
 // 两类原因则一直有效，直到插件重载。
 
@@ -28,7 +28,7 @@ type keyState struct {
 	global              *time.Time // 全局（不区分模型）禁用时刻，nil 表示没有
 	globalUntil         *time.Time // 明确的解除时刻；nil 时由 reason 决定自然日或长期禁用
 	globalReportedUntil *time.Time // 服务端文案中返回的限制时间，仅用于状态展示
-	globalReason        string     // 空串/ReasonUnverified 是当日禁用；临时限制、401 和黑名单各有独立语义
+	globalReason        string     // 空串/ReasonUnverified/ReasonRiskyEmail 是当日禁用；临时限制、401 和黑名单各有独立语义
 	cooldown            *time.Time // 短期全局冷却到期时刻（insufficient_quota），nil 表示没有
 	successCount        int        // 当日成功请求数（午夜重置）
 	magicCubeAvailable  int        // available_balance，来自 /openapi/v1/magicubes/balance
@@ -792,6 +792,7 @@ func (s *Store) isDisabled(authID, model string, now time.Time) bool {
 
 // GlobalDisableState 返回 authID 当前是否处于全局禁用，以及状态页需要的禁用原因。
 // 空原因表示普通的当日禁用（例如魔粒耗尽），ReasonUnverified 表示当日未验证邮箱，
+// ReasonRiskyEmail 表示绑定邮箱存在风险同样按当日禁用，
 // ReasonTemporaryLimit 表示服务端给出的跨日临时限制，ReasonUnauthorized / ReasonBlacklisted
 // 表示直到插件重载才恢复的长期禁用。
 func (s *Store) GlobalDisableState(authID string, now time.Time) (bool, string) {
@@ -965,6 +966,9 @@ const (
 	// ReasonUnverified 标记 403 + "账号未验证邮箱"造成的禁用。它与魔粒耗尽一样是日禁用
 	// （午夜恢复），只比默认原因多一个展示标签，让状态页能写明具体原因而不是笼统的"已禁用"。
 	ReasonUnverified = "unverified"
+	// ReasonRiskyEmail 标记 403 + "当前绑定的邮箱存在风险"造成的禁用。它和未验证邮箱一样是
+	// 可修复的账号级条件，按当日禁用处理，次日重新探测。
+	ReasonRiskyEmail = "risky_email"
 	// ReasonTemporaryLimit 标记 403 + "魔粒限制使用至 ..." 的临时账号限制。解除时刻使用
 	// 文案所示限制日期的次日 00:00，而不是简单地等到下一次午夜。
 	ReasonTemporaryLimit = "temporary_limited"

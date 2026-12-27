@@ -8,7 +8,8 @@ import (
 func TestStatusPageSchedulePresentation(t *testing.T) {
 	page := string(statusPageHTML)
 	required := []string{
-		`var SCHED_ORDER = ["unauthorized", "unverified", "temporary_limited", "blacklisted", "exhausted", "normal"];`,
+		`var SCHED_ORDER = ["unauthorized", "unverified", "risky_email", "temporary_limited", "blacklisted", "exhausted", "normal"];`,
+		`risky_email: ["b-frozen", "邮箱风险"]`,
 		`blacklisted: ["b-glob", "永久黑名单"]`,
 		`a.scheduleReportedUntil + " 解除"`,
 	}

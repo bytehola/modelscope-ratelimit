@@ -15,6 +15,7 @@ func BenchmarkAccountRestrictionClassification(b *testing.B) {
 	}{
 		{name: "TemporaryLimit", body: temporaryLimitAccountBody},
 		{name: "Blacklisted", body: blacklistedAccountBody},
+		{name: "RiskyEmail", body: riskyEmailAccountBody},
 		{name: "Ordinary403", body: `{"error":{"message":"permission denied"}}`},
 	}
 	for _, testCase := range cases {

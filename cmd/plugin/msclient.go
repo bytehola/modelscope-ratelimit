@@ -395,6 +395,8 @@ func scheduleForGlobalDisable(reason string) string {
 	switch reason {
 	case ratelimit.ReasonUnverified:
 		return "unverified"
+	case ratelimit.ReasonRiskyEmail:
+		return "risky_email"
 	case ratelimit.ReasonTemporaryLimit:
 		return "temporary_limited"
 	case ratelimit.ReasonUnauthorized:
@@ -422,14 +424,14 @@ func scheduleAfterBalance(authID, current string, available int, now time.Time) 
 	return "normal"
 }
 
-// scheduleAfterBalanceFailure 保留仍有效的失败状态。unverified / temporary_limited 都是有时效
+// scheduleAfterBalanceFailure 保留仍有效的失败状态。unverified / risky_email / temporary_limited 都是有时效
 // 的核心禁用，过期后必须立刻退出；exhausted 则可能是上一次成功余额读取得到的事实，不能在读取
 // 失败时擅自恢复。
 func scheduleAfterBalanceFailure(authID, current string, now time.Time) string {
 	if disabled, reason := store.GlobalDisableState(authID, now); disabled {
 		return scheduleForGlobalDisable(reason)
 	}
-	if current == "unverified" || current == "temporary_limited" {
+	if current == "unverified" || current == "risky_email" || current == "temporary_limited" {
 		return "normal"
 	}
 	return current
@@ -712,6 +714,13 @@ func markAccountUnverified(maskedKey string) {
 	})
 }
 
+// markAccountRiskyEmail 把该账号标记为邮箱风险。它和未验证邮箱一样只改调度状态，不修改余额。
+func markAccountRiskyEmail(maskedKey string) {
+	updateAccountByMask(maskedKey, func(account *accountSummary) {
+		setAccountSchedule(account, "risky_email", store.Now())
+	})
+}
+
 // markAccountTemporaryLimit 把该账号标记为服务端临时限制。余额仍然有效，只暂停推理调度。
 func markAccountTemporaryLimit(maskedKey string) {
 	updateAccountByMask(maskedKey, func(account *accountSummary) {
@@ -876,7 +885,7 @@ func getStaleAccountsCache() []accountSummary {
 //
 // 这些凭据在插件重载之前不会恢复，所以后台缓存刷新与午夜签到都不再探测它们：重探只能走全量取数
 // （reconfigure，或管理中心"全部签到"触发的清缓存 + 全量刷新）。余额归零（exhausted）、未验证
-// 邮箱（unverified）和临时限制（temporary_limited）刻意不在其列，因为它们仍需要探测恢复边界；
+// 邮箱（unverified）、邮箱风险（risky_email）和临时限制（temporary_limited）刻意不在其列，因为它们仍需要探测恢复边界；
 // 永久黑名单则与 unauthorized 一样不再白打上游。
 func permanentlyDisabledMaskedKeys() map[string]struct{} {
 	accountsCacheMu.Lock()

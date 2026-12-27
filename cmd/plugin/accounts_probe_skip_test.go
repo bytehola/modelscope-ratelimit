@@ -9,7 +9,7 @@ import (
 )
 
 // TestUnauthorizedMaskedKeys 守住不再探测的长期死号集合：unauthorized 与 blacklisted 进集合；
-// exhausted / unverified / temporary_limited 不进，因为它们仍依赖余额或时间边界判断恢复。
+// exhausted / unverified / risky_email / temporary_limited 不进，因为它们仍依赖余额或时间边界判断恢复。
 func TestUnauthorizedMaskedKeys(t *testing.T) {
 	seedAccountsCache(t,
 		accountSummary{MaskedKey: "masked-live", Schedule: "normal"},
@@ -17,6 +17,7 @@ func TestUnauthorizedMaskedKeys(t *testing.T) {
 		accountSummary{MaskedKey: "masked-blacklisted", Schedule: "blacklisted"},
 		accountSummary{MaskedKey: "masked-empty", Schedule: "exhausted"},
 		accountSummary{MaskedKey: "masked-unverified", Schedule: "unverified"},
+		accountSummary{MaskedKey: "masked-risky-email", Schedule: "risky_email"},
 		accountSummary{MaskedKey: "masked-temporary", Schedule: "temporary_limited"},
 	)
 
